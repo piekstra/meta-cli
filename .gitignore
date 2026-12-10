@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+Cargo.lock.orig
+.DS_Store
+.twapp-session.json
+
+# Never commit a real answer from Meta: no captures, HAR files or videos.
+# Fixtures are invented (tests/fixtures/README.md).
+/captures
+*.har
+*.raw.json
+*.mp4
+*.mov

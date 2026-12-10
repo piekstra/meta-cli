@@ -1,0 +1,21 @@
+{
+  "data": [
+    {
+      "id": "18000000000000001",
+      "media_product_type": "THREADS",
+      "media_type": "VIDEO",
+      "permalink": "https://www.threads.com/@example_studio/post/ExAmPlE0001",
+      "username": "example_studio",
+      "text": "A winter cabin with its own tune",
+      "timestamp": "2027-01-05T18:05:00+0000",
+      "shortcode": "ExAmPlE0001",
+      "is_quote_post": false
+    }
+  ],
+  "paging": {
+    "cursors": {
+      "before": "BEFORE_CURSOR",
+      "after": "AFTER_CURSOR"
+    }
+  }
+}

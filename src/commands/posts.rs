@@ -1,0 +1,1221 @@
+//! `meta posts list|get|create|publish`.
+//!
+//! Instagram Reels and Threads videos go through a container: create it,
+//! let Meta fetch or receive the video and process it, then publish it.
+//! Neither has a scheduling parameter, so a timed post is run at its time,
+//! or prepared with `--hold` and published with `posts publish` within the
+//! container's 24 hours. A Facebook Page schedules natively: a Reel through
+//! `video_reels` (start, upload, finish with `scheduled_publish_time`), a
+//! Page video through `videos` with `published=false`.
+
+use std::io::Read;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use pk_cli_core::transport::require_secure_url;
+use pk_cli_core::{confirm, output, CliError, Paged};
+use pk_cli_http::BlockingTransport;
+use serde_json::{Map, Value};
+
+use super::setup::strip_nulls;
+use super::sources::Signed;
+use super::{check_id, to_json, Ctx};
+use crate::cli::{CreateArgs, FacebookKind, GetArgs, ListArgs, PostsCmd, PublishArgs};
+use crate::dto::{one_line, Post, PostCreate};
+use crate::graph::{Api, Which, REFUSED};
+use crate::mp4::{self, VideoInfo};
+use crate::platform::Platform;
+use crate::{facebook, instagram, store, threads, time, upload, BIN};
+
+/// Between two reads of a container's or a video's processing state.
+const POLL: Duration = Duration::from_secs(10);
+
+/// A test's poll interval in milliseconds; honored only when hermetic.
+pub const TEST_POLL_ENV: &str = "META_TEST_POLL_MS";
+
+/// Instagram's caption limits.
+const IG_CAPTION: usize = 2200;
+const IG_HASHTAGS: usize = 30;
+const IG_MENTIONS: usize = 20;
+/// Threads' text limit, in UTF-8 bytes: Threads counts an emoji as its
+/// bytes, so counting every character as its bytes never undercounts.
+pub const THREADS_TEXT: usize = 500;
+/// A Facebook post's.
+const FB_CAPTION: usize = 63206;
+
+/// Query parameters that make a link a referral or affiliate link.
+const REFERRAL_PARAMS: &[&str] = &[
+    "ref",
+    "referral",
+    "referrer",
+    "aff",
+    "aff_id",
+    "affiliate",
+    "tag",
+    "via",
+    "invite",
+];
+/// Words that say so in a caption.
+const DISCLOSURES: &[&str] = &[
+    "referral",
+    "affiliate",
+    "#ad",
+    "commission",
+    "sponsored",
+    "partner link",
+];
+
+pub fn run(ctx: &Ctx, cmd: &PostsCmd) -> Result<(), CliError> {
+    match cmd {
+        PostsCmd::List(a) => list(ctx, a),
+        PostsCmd::Get(a) => get(ctx, a),
+        PostsCmd::Create(a) => create(ctx, a),
+        PostsCmd::Publish(a) => publish(ctx, a),
+    }
+}
+
+// ---------------------------------------------------------------- list, get
+
+fn list(ctx: &Ctx, a: &ListArgs) -> Result<(), CliError> {
+    if !(1..=100).contains(&a.limit) {
+        return Err(CliError::Usage("--limit is 1 to 100".into()));
+    }
+    let since = a
+        .since
+        .as_deref()
+        .map(|d| time::day_start("since", d, false))
+        .transpose()?;
+    let until = a
+        .until
+        .as_deref()
+        .map(|d| time::day_start("until", d, true))
+        .transpose()?;
+    if let (Some(s), Some(u)) = (since, until) {
+        if s >= u {
+            return Err(CliError::Usage("--since is after --until".into()));
+        }
+    }
+    let signed = Signed::open(ctx)?;
+    let platforms = chosen(ctx, &signed)?;
+    let mut range: Vec<(&str, String)> = Vec::new();
+    if let Some(s) = since {
+        range.push(("since", s.to_string()));
+    }
+    if let Some(u) = until {
+        range.push(("until", u.to_string()));
+    }
+    let mut items: Vec<Post> = Vec::new();
+    let mut warnings: Vec<(String, String)> = Vec::new();
+    for p in &platforms {
+        let read = match p {
+            Platform::Instagram => list_instagram(&signed, a, &range),
+            Platform::Facebook => list_facebook(&signed, a, &range),
+            Platform::Threads => list_threads(&signed, a, &range),
+        };
+        match read {
+            Ok(r) => {
+                items.extend(r.posts);
+                if r.more {
+                    warnings.push((
+                        "more-posts".into(),
+                        format!("{} has more posts than --limit {}", p.title(), a.limit),
+                    ));
+                }
+                if r.insights_missing > 0 {
+                    warnings.push((
+                        "insights-missing".into(),
+                        format!("{}: {} posts' views did not read", p.title(), r.insights_missing),
+                    ));
+                }
+            }
+            // One platform asked for: its failure is the answer.
+            Err(e) if platforms.len() == 1 => return Err(e),
+            Err(e) => warnings.push(("platform-failed".into(), format!("{}: {}", p.title(), e.message()))),
+        }
+    }
+    items.sort_by(|x, y| {
+        let at = |p: &Post| p.published_at.clone().or(p.scheduled_at.clone()).unwrap_or_default();
+        at(y).cmp(&at(x))
+    });
+    let mut page = Paged::new("post", items.iter().map(to_json).collect::<Result<Vec<_>, _>>()?);
+    for (code, msg) in warnings {
+        page.warn(code, msg);
+    }
+    output::emit(ctx.json(), "post-list", to_json(&page)?, |v| {
+        print_posts(&output::rows_of(v, "items"));
+        for w in output::rows_of(v, "warnings") {
+            eprintln!("warning: {}", w["message"].as_str().unwrap_or(""));
+        }
+    });
+    Ok(())
+}
+
+fn print_posts(rows: &[Value]) {
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            let day = r["published_at"]
+                .as_str()
+                .or(r["scheduled_at"].as_str())
+                .map(|t| t.chars().take(10).collect::<String>());
+            r["date"] = day.into();
+            r["caption"] = r["caption"].as_str().map(|c| one_line(c, 40)).into();
+            r
+        })
+        .collect();
+    output::table(&output::table_view(
+        &rows,
+        &[
+            "platform", "id", "date", "kind", "views", "likes", "comments", "shares", "caption",
+        ],
+    ));
+}
+
+/// The platforms a read covers: the one --platform names, or every one
+/// signed in.
+pub fn chosen(ctx: &Ctx, signed: &Signed) -> Result<Vec<Platform>, CliError> {
+    if let Some(p) = ctx.platform {
+        return Ok(vec![p]);
+    }
+    let mut out = Vec::new();
+    for p in Platform::ALL {
+        if signed.signed_in(p)? {
+            out.push(p);
+        }
+    }
+    if out.is_empty() {
+        return Err(signed.not_signed_in());
+    }
+    Ok(out)
+}
+
+/// One platform's posts.
+pub struct Listed {
+    pub posts: Vec<Post>,
+    pub more: bool,
+    pub insights_missing: usize,
+}
+
+pub fn list_instagram(signed: &Signed, a: &ListArgs, range: &[(&str, String)]) -> Result<Listed, CliError> {
+    let (api, s) = signed.graph_page_api()?;
+    let ig = signed.ig_user(&s)?;
+    let mut q = vec![("fields", instagram::MEDIA_FIELDS.to_string())];
+    q.extend(range.iter().cloned());
+    let (media, more) = api.list(&format!("/{ig}/media"), &q, a.limit as usize)?;
+    let mut posts: Vec<Post> = media.iter().filter_map(instagram::post).collect();
+    let mut missing = 0;
+    if !a.no_insights {
+        for p in posts.iter_mut().filter(|p| is_video(p)) {
+            match ig_insights(&api, &p.id) {
+                Ok(v) => instagram::add_insights(p, &v),
+                Err(_) => missing += 1,
+            }
+        }
+    }
+    Ok(Listed {
+        posts,
+        more,
+        insights_missing: missing,
+    })
+}
+
+fn is_video(p: &Post) -> bool {
+    matches!(p.kind.as_deref(), Some("reel") | Some("video"))
+}
+
+fn ig_insights(api: &Api<'_, BlockingTransport>, id: &str) -> Result<Value, CliError> {
+    api.get(
+        &format!("/{id}/insights"),
+        &[("metric", instagram::REEL_METRICS.to_string())],
+    )
+}
+
+pub fn list_facebook(signed: &Signed, a: &ListArgs, range: &[(&str, String)]) -> Result<Listed, CliError> {
+    let (api, s) = signed.graph_page_api()?;
+    let mut q = vec![("fields", facebook::POST_FIELDS.to_string())];
+    q.extend(range.iter().cloned());
+    let (raw, more) = api.list(&format!("/{}/posts", s.page_id), &q, a.limit as usize)?;
+    let mut posts = Vec::new();
+    let mut missing = 0;
+    for m in &raw {
+        let Some(mut p) = facebook::post(m) else { continue };
+        if !a.no_insights {
+            if let Some(video) = facebook::video_id(m) {
+                match api.get(&format!("/{video}/video_insights"), &[]) {
+                    Ok(v) => p.counts.views = facebook::views(&v),
+                    Err(_) => missing += 1,
+                }
+            }
+        }
+        posts.push(p);
+    }
+    Ok(Listed {
+        posts,
+        more,
+        insights_missing: missing,
+    })
+}
+
+pub fn list_threads(signed: &Signed, a: &ListArgs, range: &[(&str, String)]) -> Result<Listed, CliError> {
+    let (api, _) = signed.threads_api()?;
+    let mut q = vec![("fields", threads::POST_FIELDS.to_string())];
+    q.extend(range.iter().cloned());
+    let (raw, more) = api.list("/me/threads", &q, a.limit as usize)?;
+    let mut posts: Vec<Post> = raw.iter().filter_map(threads::post).collect();
+    let mut missing = 0;
+    if !a.no_insights {
+        for p in posts.iter_mut() {
+            match api.get(
+                &format!("/{}/insights", p.id),
+                &[("metric", threads::METRICS.to_string())],
+            ) {
+                Ok(v) => threads::add_insights(p, &v),
+                Err(_) => missing += 1,
+            }
+        }
+    }
+    Ok(Listed {
+        posts,
+        more,
+        insights_missing: missing,
+    })
+}
+
+fn get(ctx: &Ctx, a: &GetArgs) -> Result<(), CliError> {
+    let platform = ctx.need_platform("posts get")?;
+    check_id(&a.id, "post")?;
+    let signed = Signed::open(ctx)?;
+    let post = read_post(&signed, platform, &a.id, true)?;
+    output::emit(ctx.json(), "post", to_json(&post)?, |v| {
+        print_posts(std::slice::from_ref(v));
+        if let Some(u) = v["url"].as_str() {
+            println!("{u}");
+        }
+    });
+    Ok(())
+}
+
+/// One post with its counts. A Facebook id with no `_` is a video's (one
+/// `posts create` made), read as the video.
+pub fn read_post(signed: &Signed, platform: Platform, id: &str, insights: bool) -> Result<Post, CliError> {
+    let changed = || {
+        CliError::Upstream(format!(
+            "{} answered the read of {id} with no post in it",
+            platform.title()
+        ))
+    };
+    match platform {
+        Platform::Instagram => {
+            let (api, _) = signed.graph_page_api()?;
+            let m = api.get(&format!("/{id}"), &[("fields", instagram::MEDIA_FIELDS.to_string())])?;
+            let mut p = instagram::post(&m).ok_or_else(changed)?;
+            if insights && is_video(&p) {
+                if let Ok(v) = ig_insights(&api, id) {
+                    instagram::add_insights(&mut p, &v);
+                }
+            }
+            Ok(p)
+        }
+        Platform::Facebook => {
+            let (api, _) = signed.graph_page_api()?;
+            let video = !id.contains('_');
+            let fields = if video {
+                facebook::VIDEO_FIELDS
+            } else {
+                facebook::POST_FIELDS
+            };
+            let m = api.get(&format!("/{id}"), &[("fields", fields.to_string())])?;
+            let mut p = if video {
+                facebook::video_post(&m)
+            } else {
+                facebook::post(&m)
+            }
+            .ok_or_else(changed)?;
+            let video_id = if video {
+                Some(id.to_string())
+            } else {
+                facebook::video_id(&m)
+            };
+            if let (true, Some(v)) = (insights, video_id) {
+                if let Ok(i) = api.get(&format!("/{v}/video_insights"), &[]) {
+                    p.counts.views = facebook::views(&i);
+                }
+            }
+            Ok(p)
+        }
+        Platform::Threads => {
+            let (api, _) = signed.threads_api()?;
+            let m = api.get(&format!("/{id}"), &[("fields", threads::POST_FIELDS.to_string())])?;
+            let mut p = threads::post(&m).ok_or_else(changed)?;
+            if insights {
+                if let Ok(v) = api.get(&format!("/{id}/insights"), &[("metric", threads::METRICS.to_string())]) {
+                    threads::add_insights(&mut p, &v);
+                }
+            }
+            Ok(p)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- create
+
+/// A post, checked before anything is read from the Keychain or sent.
+struct Plan {
+    platform: Platform,
+    caption: String,
+    video: String,
+    info: VideoInfo,
+    video_url: Option<String>,
+    publish_at: Option<u64>,
+    facebook_as: Option<FacebookKind>,
+    topic_tag: Option<String>,
+    hold: bool,
+    wait: Duration,
+}
+
+impl Plan {
+    fn kind(&self) -> &'static str {
+        match (self.platform, self.facebook_as) {
+            (Platform::Instagram, _) | (Platform::Facebook, Some(FacebookKind::Reel)) => "reel",
+            _ => "video",
+        }
+    }
+
+    fn summary(&self) -> String {
+        let what = Path::new(&self.video)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.video.clone());
+        let place = self.platform.title();
+        match (self.hold, self.publish_at) {
+            (true, _) => format!("upload {what} to {place} as a {} and hold it unpublished", self.kind()),
+            (_, Some(t)) => format!(
+                "schedule {what} on {place} as a {} for {}",
+                self.kind(),
+                time::from_unix(t)
+            ),
+            _ => format!("publish {what} to {place} as a {} now", self.kind()),
+        }
+    }
+}
+
+fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
+    let platform = ctx.need_platform("posts create")?;
+    if !(1..=60).contains(&a.wait) {
+        return Err(CliError::Usage("--wait is 1 to 60 minutes".into()));
+    }
+    let only = |flag: &str, set: bool, on: Platform| -> Result<(), CliError> {
+        if set && platform != on {
+            return Err(CliError::Usage(format!("{flag} is for {} only", on.title())));
+        }
+        Ok(())
+    };
+    only("--cover-url", a.cover_url.is_some(), Platform::Instagram)?;
+    only("--thumb-offset", a.thumb_offset.is_some(), Platform::Instagram)?;
+    only("--reels-only", a.reels_only, Platform::Instagram)?;
+    only("--facebook-as", a.facebook_as.is_some(), Platform::Facebook)?;
+    only("--topic-tag", a.topic_tag.is_some(), Platform::Threads)?;
+    if let Some(t) = &a.topic_tag {
+        let t = t.trim();
+        if t.is_empty() || t.chars().count() > 50 || t.contains(['.', '&']) || t.chars().any(char::is_control) {
+            return Err(CliError::Usage(
+                "--topic-tag is a short topic with no `.` or `&` (Threads refuses those)".into(),
+            ));
+        }
+    }
+    only("--publish-at", a.publish_at.is_some(), Platform::Facebook).map_err(|e| {
+        e.with_remedy(
+            "Instagram and Threads have no scheduling: run `posts create` at the time, or --hold now and \
+             `posts publish` at the time (within 24 hours)",
+        )
+    })?;
+    if a.hold && platform == Platform::Facebook {
+        return Err(CliError::Usage(
+            "--hold is for Instagram and Threads; Facebook schedules with --publish-at".into(),
+        ));
+    }
+    let caption = read_caption(a)?;
+    check_caption(platform, &caption)?;
+
+    let ext_ok = a
+        .video
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mov"));
+    if !ext_ok {
+        return Err(CliError::Usage(format!(
+            "{}: the video is an .mp4 or .mov file",
+            a.video.display()
+        )));
+    }
+    let info = mp4::read(&a.video)?;
+    let shown = a.video.display().to_string();
+    let bad = |why: String| CliError::Usage(format!("{shown}: {why}"));
+    if let Some(u) = &a.video_url {
+        require_secure_url(u).map_err(|_| CliError::Usage("--video-url is an https address".into()))?;
+    } else if info.bytes > upload::MAX_VIDEO_BYTES {
+        return Err(bad(format!(
+            "{} MB; meta uploads at most {} MB (or give --video-url)",
+            info.bytes / (1024 * 1024),
+            upload::MAX_VIDEO_BYTES / (1024 * 1024)
+        )));
+    }
+    if let Some(u) = &a.cover_url {
+        require_secure_url(u).map_err(|_| CliError::Usage("--cover-url is an https address".into()))?;
+    }
+    let secs = info.duration;
+    let mut facebook_as = None;
+    match platform {
+        Platform::Instagram => {
+            if !(3.0..=900.0).contains(&secs) {
+                return Err(bad(format!(
+                    "{secs:.1} s; an Instagram Reel is 3 seconds to 15 minutes"
+                )));
+            }
+            if info.width > 1920 {
+                return Err(bad(format!("{} pixels wide; Instagram takes at most 1920", info.width)));
+            }
+            if !info.moov_first && a.video_url.is_none() {
+                return Err(
+                    bad("its index (`moov`) comes after the media; Instagram needs it first".into())
+                        .with_remedy("export it again with `ffmpeg -i IN -c copy -movflags +faststart OUT.mp4`"),
+                );
+            }
+        }
+        Platform::Threads => {
+            if a.video_url.is_none() {
+                return Err(CliError::Usage(
+                    "Threads fetches the video itself: give --video-url, a public https address serving this file"
+                        .into(),
+                ));
+            }
+            if secs > 300.0 {
+                return Err(bad(format!("{secs:.1} s; a Threads video is at most 5 minutes")));
+            }
+        }
+        Platform::Facebook => {
+            let reel_shaped = info.is_nine_sixteen() && (3.0..=90.0).contains(&secs);
+            let kind = a.facebook_as.unwrap_or(if reel_shaped {
+                FacebookKind::Reel
+            } else {
+                FacebookKind::Video
+            });
+            if kind == FacebookKind::Reel && !reel_shaped {
+                return Err(bad(format!(
+                    "{}x{}, {secs:.1} s; a Facebook Reel is vertical 9:16 and 3 to 90 seconds",
+                    info.width, info.height
+                ))
+                .with_remedy("--facebook-as video posts it as a Page video"));
+            }
+            facebook_as = Some(kind);
+        }
+    }
+    let publish_at = match &a.publish_at {
+        Some(s) => {
+            let at = time::parse_publish_at(s)?;
+            let now = crate::now();
+            let reel = facebook_as == Some(FacebookKind::Reel);
+            let (most, said) = if reel {
+                (29 * 86400, "29 days")
+            } else {
+                (180 * 86400, "6 months")
+            };
+            if at <= now + 600 || at >= now + most {
+                return Err(CliError::Usage(format!(
+                    "--publish-at is {}; Facebook schedules a {} from 10 minutes to {said} ahead",
+                    time::from_unix(at),
+                    if reel { "Reel" } else { "Page video" }
+                )));
+            }
+            Some(at)
+        }
+        None => None,
+    };
+    Ok(Plan {
+        platform,
+        caption,
+        video: shown,
+        info,
+        video_url: a.video_url.clone(),
+        publish_at,
+        facebook_as,
+        topic_tag: a.topic_tag.as_deref().map(|t| t.trim().to_string()),
+        hold: a.hold,
+        wait: Duration::from_secs(a.wait * 60),
+    })
+}
+
+fn read_caption(a: &CreateArgs) -> Result<String, CliError> {
+    let raw = match (&a.caption, &a.caption_file) {
+        (Some(c), _) => c.clone(),
+        (None, Some(p)) if p.as_os_str() == "-" => {
+            let mut s = String::new();
+            std::io::stdin()
+                .take(256 * 1024)
+                .read_to_string(&mut s)
+                .map_err(|e| CliError::Usage(format!("reading the caption from standard input: {e}")))?;
+            s
+        }
+        (None, Some(p)) => std::fs::read_to_string(p).map_err(|e| CliError::Usage(format!("{}: {e}", p.display())))?,
+        (None, None) => return Err(CliError::Usage("give --caption or --caption-file".into())),
+    };
+    let caption = raw.trim().to_string();
+    if caption.is_empty() {
+        return Err(CliError::Usage("the caption is empty".into()));
+    }
+    Ok(caption)
+}
+
+/// The platform's limits, and the studio's rule that a caption with a
+/// referral link says so.
+fn check_caption(platform: Platform, caption: &str) -> Result<(), CliError> {
+    let words = || caption.split_whitespace();
+    let (size, unit, limit, name) = match platform {
+        Platform::Instagram => (caption.chars().count(), "characters", IG_CAPTION, "Instagram"),
+        Platform::Threads => (caption.len(), "bytes of UTF-8", THREADS_TEXT, "Threads"),
+        Platform::Facebook => (caption.chars().count(), "characters", FB_CAPTION, "Facebook"),
+    };
+    if size > limit {
+        return Err(CliError::Usage(format!(
+            "the caption is {size} {unit}; {name} takes {limit}"
+        )));
+    }
+    if platform == Platform::Instagram {
+        let tags = words().filter(|w| w.starts_with('#') && w.len() > 1).count();
+        let mentions = words().filter(|w| w.starts_with('@') && w.len() > 1).count();
+        if tags > IG_HASHTAGS {
+            return Err(CliError::Usage(format!(
+                "{tags} hashtags; Instagram takes {IG_HASHTAGS}"
+            )));
+        }
+        if mentions > IG_MENTIONS {
+            return Err(CliError::Usage(format!(
+                "{mentions} @-mentions; Instagram takes {IG_MENTIONS}"
+            )));
+        }
+    }
+    if undisclosed_referral(caption) {
+        return Err(CliError::Usage(
+            "the caption has a referral link and does not say so; a post with a referral link says so in its \
+             caption (\"referral link\", \"affiliate link\", #ad)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn undisclosed_referral(caption: &str) -> bool {
+    let lower = caption.to_lowercase();
+    let referral_link = lower
+        .split_whitespace()
+        .filter(|w| w.contains("http://") || w.contains("https://"))
+        .any(|w| {
+            REFERRAL_PARAMS
+                .iter()
+                .any(|p| w.contains(&format!("?{p}=")) || w.contains(&format!("&{p}=")))
+        });
+    referral_link && !DISCLOSURES.iter().any(|d| lower.contains(d))
+}
+
+fn create(ctx: &Ctx, a: &CreateArgs) -> Result<(), CliError> {
+    let plan = plan(ctx, a)?;
+    if a.dry_run {
+        let mut v = base(&plan, "dry_run", true);
+        v.insert("kind".into(), plan.kind().into());
+        v.insert("width".into(), plan.info.width.into());
+        v.insert("height".into(), plan.info.height.into());
+        v.insert("seconds".into(), ((plan.info.duration * 10.0).round() / 10.0).into());
+        v.insert("would".into(), plan.summary().into());
+        return emit_created(ctx, Value::Object(v));
+    }
+    confirm::gate(&ctx.common, a.force, &plan.summary())?;
+    let signed = Signed::open(ctx)?;
+    let v = match plan.platform {
+        Platform::Instagram => instagram_create(ctx, &signed, &plan, a),
+        Platform::Threads => threads_create(ctx, &signed, &plan),
+        Platform::Facebook => facebook_create(ctx, &signed, &plan),
+    }?;
+    emit_created(ctx, v)
+}
+
+/// The fields every `post-create/v1` carries.
+fn base(plan: &Plan, status: &str, dry_run: bool) -> Map<String, Value> {
+    let mut v = Map::new();
+    v.insert("platform".into(), plan.platform.name().into());
+    v.insert("status".into(), status.into());
+    v.insert("dry_run".into(), dry_run.into());
+    if let Some(t) = plan.publish_at {
+        v.insert("scheduled_at".into(), time::from_unix(t).into());
+    }
+    v.insert("caption".into(), plan.caption.clone().into());
+    v.insert("video".into(), plan.video.clone().into());
+    if let Some(u) = &plan.video_url {
+        v.insert("video_url".into(), u.clone().into());
+    }
+    if let Some(t) = &plan.topic_tag {
+        v.insert("topic_tag".into(), t.clone().into());
+    }
+    v
+}
+
+/// The document as social/v1's `PostCreate`, so `dry_run` follows from the
+/// status; what meta adds (`kind`, `container_id`, `verified`, …) rides in
+/// its extras.
+fn emit_created(ctx: &Ctx, v: Value) -> Result<(), CliError> {
+    let Value::Object(mut m) = strip_nulls(v) else {
+        return Err(CliError::Upstream("post-create is not an object".into()));
+    };
+    let mut take = |k: &str| m.remove(k).and_then(|v| v.as_str().map(str::to_string));
+    let mut doc = PostCreate::new(
+        &take("platform").unwrap_or_default(),
+        &take("status").unwrap_or_default(),
+    );
+    doc.id = take("id");
+    doc.url = take("url");
+    doc.scheduled_at = take("scheduled_at");
+    doc.caption = take("caption");
+    doc.video = take("video");
+    m.remove("dry_run");
+    doc.extra = m;
+    output::emit(ctx.json(), "post-create", to_json(&doc)?, |v| {
+        let place = v["platform"].as_str().unwrap_or("-");
+        let id = v["id"].as_str().unwrap_or("-");
+        match v["status"].as_str() {
+            Some("dry_run") => println!(
+                "Dry run: would {}. Nothing was sent.",
+                v["would"].as_str().unwrap_or("post")
+            ),
+            Some("draft") => {
+                let c = v["container_id"].as_str().unwrap_or("-");
+                println!(
+                    "Held on {place}: container {c}. `{BIN} posts publish {c} --platform {place}` publishes it, within 24 hours."
+                )
+            }
+            Some("scheduled") => println!(
+                "Scheduled on {place} for {}: {id} {}",
+                v["scheduled_at"].as_str().unwrap_or("-"),
+                v["url"].as_str().unwrap_or("")
+            ),
+            Some("processing") => println!(
+                "Sent to {place} ({id}); Meta is still processing it and finishes it on its own. \
+                 `{BIN} posts get {id} --platform {place}` shows it."
+            ),
+            _ => println!("Published to {place}: {} ({id})", v["url"].as_str().unwrap_or("-")),
+        }
+        if let Some(w) = v["warning"].as_str() {
+            eprintln!("warning: {w}");
+        }
+    });
+    Ok(())
+}
+
+fn instagram_create(ctx: &Ctx, signed: &Signed, plan: &Plan, a: &CreateArgs) -> Result<Value, CliError> {
+    let (api, s) = signed.graph_page_api()?;
+    let ig = signed.ig_user(&s)?;
+    let mut form = vec![
+        ("media_type", "REELS".to_string()),
+        ("caption", plan.caption.clone()),
+        ("share_to_feed", (!a.reels_only).to_string()),
+    ];
+    if let Some(u) = &a.cover_url {
+        form.push(("cover_url", u.clone()));
+    }
+    if let Some(ms) = a.thumb_offset {
+        form.push(("thumb_offset", ms.to_string()));
+    }
+    match &plan.video_url {
+        Some(u) => form.push(("video_url", u.clone())),
+        None => form.push(("upload_type", "resumable".into())),
+    }
+    let c = api.post(&format!("/{ig}/media"), &form)?;
+    let container = id_of(&c, "id", "Instagram's container")?;
+    if plan.video_url.is_none() {
+        ctx.note(format!(
+            "Uploading {} ({} KB) to Instagram.",
+            plan.video,
+            plan.info.bytes / 1024
+        ));
+        // Our own address on the upload host, never the `uri` the answer
+        // names: the token goes only where meta chose to send it.
+        let url = format!(
+            "{}/ig-api-upload/{}/{container}",
+            signed.hosts.rupload, signed.hosts.version
+        );
+        let bytes = read_video(&plan.video)?;
+        check_upload(upload::send_video(&signed.transport, &url, &s.page_token, bytes)?)?;
+    }
+    ctx.note("Instagram is processing the video.");
+    let state = wait_ready(&api, Platform::Instagram, &container, plan.wait)?;
+    let mut v = base(plan, "draft", false);
+    v.insert("container_id".into(), container.clone().into());
+    if plan.hold {
+        return Ok(Value::Object(v));
+    }
+    if state == "PUBLISHED" {
+        return Err(already_published(Platform::Instagram, &container));
+    }
+    publish_instagram(&api, &ig, &container, &mut v)?;
+    read_back(signed, Platform::Instagram, &mut v);
+    Ok(Value::Object(v))
+}
+
+fn publish_instagram(
+    api: &Api<'_, BlockingTransport>,
+    ig: &str,
+    container: &str,
+    v: &mut Map<String, Value>,
+) -> Result<(), CliError> {
+    let r = api.post(
+        &format!("/{ig}/media_publish"),
+        &[("creation_id", container.to_string())],
+    )?;
+    let id = id_of(&r, "id", "Instagram's published post")?;
+    v.insert("id".into(), id.into());
+    v.insert("status".into(), "published".into());
+    // A partial success: the Reel is up without its caption or its tags.
+    if let Some(issue) = r["config_issue"].as_str() {
+        v.insert(
+            "warning".into(),
+            format!("Instagram published it with an issue: {}", one_line(issue, 80)).into(),
+        );
+    }
+    Ok(())
+}
+
+fn threads_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, CliError> {
+    let (api, s) = signed.threads_api()?;
+    let mut form = vec![
+        ("media_type", "VIDEO".to_string()),
+        ("video_url", plan.video_url.clone().unwrap_or_default()),
+        ("text", plan.caption.clone()),
+    ];
+    if let Some(t) = &plan.topic_tag {
+        form.push(("topic_tag", t.clone()));
+    }
+    let c = api.post(&format!("/{}/threads", s.user_id), &form)?;
+    let container = id_of(&c, "id", "Threads' container")?;
+    ctx.note("Threads is fetching and processing the video.");
+    wait_ready(&api, Platform::Threads, &container, plan.wait)?;
+    let mut v = base(plan, "draft", false);
+    v.insert("container_id".into(), container.clone().into());
+    if plan.hold {
+        return Ok(Value::Object(v));
+    }
+    publish_threads(&api, &s.user_id, &container, &mut v)?;
+    read_back(signed, Platform::Threads, &mut v);
+    Ok(Value::Object(v))
+}
+
+fn publish_threads(
+    api: &Api<'_, BlockingTransport>,
+    user_id: &str,
+    container: &str,
+    v: &mut Map<String, Value>,
+) -> Result<(), CliError> {
+    // Publishing a published container answers the post it became.
+    let r = api.post(
+        &format!("/{user_id}/threads_publish"),
+        &[("creation_id", container.to_string())],
+    )?;
+    v.insert("id".into(), id_of(&r, "id", "Threads' published post")?.into());
+    v.insert("status".into(), "published".into());
+    Ok(())
+}
+
+fn facebook_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, CliError> {
+    let (api, s) = signed.graph_page_api()?;
+    let page = &s.page_id;
+    let reel = plan.facebook_as == Some(FacebookKind::Reel);
+    let video_id = if reel {
+        let start = api.post(
+            &format!("/{page}/video_reels"),
+            &[("upload_phase", "start".to_string())],
+        )?;
+        let video_id = id_of(&start, "video_id", "Facebook's upload")?;
+        let url = format!(
+            "{}/video-upload/{}/{video_id}",
+            signed.hosts.rupload, signed.hosts.version
+        );
+        let answer = match &plan.video_url {
+            Some(u) => upload::send_hosted(&signed.transport, &url, &s.page_token, u)?,
+            None => {
+                ctx.note(format!(
+                    "Uploading {} ({} KB) to Facebook.",
+                    plan.video,
+                    plan.info.bytes / 1024
+                ));
+                upload::send_video(&signed.transport, &url, &s.page_token, read_video(&plan.video)?)?
+            }
+        };
+        check_upload(answer)?;
+        let mut form = vec![
+            ("video_id", video_id.clone()),
+            ("upload_phase", "finish".to_string()),
+            ("description", plan.caption.clone()),
+        ];
+        match plan.publish_at {
+            Some(t) => {
+                form.push(("video_state", "SCHEDULED".into()));
+                form.push(("scheduled_publish_time", t.to_string()));
+            }
+            None => form.push(("video_state", "PUBLISHED".into())),
+        }
+        let fin = api.post(&format!("/{page}/video_reels"), &form)?;
+        if fin["success"] == false {
+            return Err(
+                CliError::Upstream("Facebook did not accept the Reel at its last step".into()).because(REFUSED),
+            );
+        }
+        video_id
+    } else {
+        let mut form = vec![("description", plan.caption.clone())];
+        match plan.publish_at {
+            Some(t) => {
+                form.push(("published", "false".into()));
+                form.push(("scheduled_publish_time", t.to_string()));
+            }
+            None => form.push(("published", "true".into())),
+        }
+        match &plan.video_url {
+            Some(u) => form.push(("file_url", u.clone())),
+            None => {
+                ctx.note(format!(
+                    "Uploading {} ({} KB) to Facebook.",
+                    plan.video,
+                    plan.info.bytes / 1024
+                ));
+                form.push((
+                    "fbuploader_video_file_chunk",
+                    upload_session(signed, plan, &s.user_token)?,
+                ));
+            }
+        }
+        let video_api = Api::new(
+            &signed.transport,
+            signed.hosts.graph_video.clone(),
+            s.page_token.clone(),
+            Which::Graph,
+        );
+        let r = video_api.post(&format!("/{page}/videos"), &form)?;
+        id_of(&r, "id", "Facebook's video")?
+    };
+    ctx.note("Facebook is processing the video.");
+    let status = match wait_video(&api, &video_id, plan.wait)? {
+        true if plan.publish_at.is_some() => "scheduled",
+        true => "published",
+        false => "processing",
+    };
+    let mut v = base(plan, status, false);
+    v.insert("id".into(), video_id.clone().into());
+    v.insert("video_id".into(), video_id.clone().into());
+    v.insert("kind".into(), plan.kind().into());
+    read_back(signed, Platform::Facebook, &mut v);
+    if v.get("url").is_none() && reel {
+        v.insert("url".into(), format!("https://www.facebook.com/reel/{video_id}").into());
+    }
+    Ok(Value::Object(v))
+}
+
+/// A Page video's bytes through a Graph upload session: the app's
+/// `uploads` edge opens it with the user token, the bytes go to
+/// `/upload:<id>`, and the answer's handle names the file to `videos`.
+fn upload_session(signed: &Signed, plan: &Plan, user_token: &str) -> Result<String, CliError> {
+    let app_id = signed.cfg.app_id.clone().ok_or_else(|| {
+        CliError::Usage("the Meta app id is not set".into()).with_remedy(format!("`{BIN} auth set-app --app-id <ID>`"))
+    })?;
+    let api = Api::new(
+        &signed.transport,
+        signed.hosts.graph.clone(),
+        user_token.to_string(),
+        Which::Graph,
+    );
+    let name = Path::new(&plan.video)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "video.mp4".into());
+    let opened = api.post(
+        &format!("/{app_id}/uploads"),
+        &[
+            ("file_name", name),
+            ("file_length", plan.info.bytes.to_string()),
+            ("file_type", "video/mp4".to_string()),
+        ],
+    )?;
+    let session = opened["id"].as_str().unwrap_or_default();
+    let safe = session.starts_with("upload:")
+        && session.len() < 512
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '='));
+    if !safe {
+        return Err(CliError::Upstream(
+            "Facebook answered the upload session with an id meta does not know".into(),
+        ));
+    }
+    let url = format!("{}/{session}", signed.hosts.graph);
+    let answer = upload::send_file(&signed.transport, &url, user_token, read_video(&plan.video)?)?;
+    match answer.body["h"].as_str() {
+        Some(h) if answer.ok() => Ok(h.to_string()),
+        _ => Err(CliError::Upstream(answer.reason()).because(REFUSED)),
+    }
+}
+
+fn read_video(path: &str) -> Result<Vec<u8>, CliError> {
+    std::fs::read(path).map_err(|e| CliError::Usage(format!("{path}: {e}")))
+}
+
+fn check_upload(answer: upload::Answer) -> Result<(), CliError> {
+    if answer.ok() {
+        Ok(())
+    } else if answer.status == 401 || answer.status == 403 {
+        Err(CliError::Auth(answer.reason()).with_remedy(format!("`{BIN} auth status --check`")))
+    } else {
+        Err(CliError::Upstream(answer.reason()).because(REFUSED))
+    }
+}
+
+/// An id from a Meta answer, checked before it goes into a path.
+pub fn id_of(v: &Value, key: &str, what: &str) -> Result<String, CliError> {
+    let id = match &v[key] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    check_id(&id, "post").map_err(|_| CliError::Upstream(format!("{what} came back without an id meta can use")))?;
+    Ok(id)
+}
+
+fn poll_interval() -> Duration {
+    if store::hermetic() {
+        if let Some(ms) = std::env::var(TEST_POLL_ENV).ok().and_then(|v| v.parse::<u64>().ok()) {
+            return Duration::from_millis(ms);
+        }
+    }
+    POLL
+}
+
+/// Wait until a container is processed; its final state (`FINISHED`, or
+/// `PUBLISHED` when it already was).
+fn wait_ready(
+    api: &Api<'_, BlockingTransport>,
+    p: Platform,
+    container: &str,
+    wait: Duration,
+) -> Result<String, CliError> {
+    let (fields, key) = match p {
+        Platform::Instagram => ("status_code,status", "status_code"),
+        _ => ("status,error_message", "status"),
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        let v = api.get(&format!("/{container}"), &[("fields", fields.to_string())])?;
+        let state = v[key].as_str().unwrap_or("").to_string();
+        match state.as_str() {
+            "FINISHED" | "PUBLISHED" => return Ok(state),
+            "ERROR" => {
+                let why = v["error_message"]
+                    .as_str()
+                    .or_else(|| v["status"].as_str())
+                    .unwrap_or("no reason given");
+                return Err(CliError::Upstream(format!(
+                    "{} could not process the video: {}",
+                    p.title(),
+                    one_line(why, 200)
+                ))
+                .because(REFUSED));
+            }
+            "EXPIRED" => {
+                return Err(CliError::Upstream(format!(
+                    "the {} container {container} expired (24 hours); run `posts create` again",
+                    p.title()
+                ))
+                .because(REFUSED))
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(CliError::Upstream(format!(
+                "{} is still processing container {container} after {} minutes",
+                p.title(),
+                wait.as_secs() / 60
+            ))
+            .with_remedy(format!(
+                "`{BIN} posts publish {container} --platform {}` once it is ready",
+                p.name()
+            )));
+        }
+        std::thread::sleep(poll_interval());
+    }
+}
+
+/// Wait until Facebook has processed a video and published or scheduled
+/// it: true when done, false when still processing at the deadline (Meta
+/// finishes it on its own). An error state is an error.
+fn wait_video(api: &Api<'_, BlockingTransport>, video_id: &str, wait: Duration) -> Result<bool, CliError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let v = api.get(&format!("/{video_id}"), &[("fields", "status".to_string())])?;
+        let st = &v["status"];
+        let video = st["video_status"].as_str().unwrap_or("");
+        let processing = st["processing_phase"]["status"].as_str().unwrap_or("");
+        let publish = st["publishing_phase"]["publish_status"].as_str().unwrap_or("");
+        let publishing = st["publishing_phase"]["status"].as_str().unwrap_or("");
+        if matches!(video, "error" | "upload_failed" | "expired") || processing == "error" || publishing == "error" {
+            let why = st["processing_phase"]["error"]["message"]
+                .as_str()
+                .or_else(|| st["publishing_phase"]["error"]["message"].as_str())
+                .unwrap_or(video);
+            return Err(
+                CliError::Upstream(format!("Facebook could not process the video: {}", one_line(why, 200)))
+                    .because(REFUSED),
+            );
+        }
+        // Meta's guide spells the finished phase both `complete` and `completed`.
+        let phase_done = matches!(publishing, "complete" | "completed");
+        if video == "ready" && (phase_done || matches!(publish, "published" | "scheduled")) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(poll_interval());
+    }
+}
+
+/// Read the new post back for its address: a write is reported from what
+/// the platform shows, not from what was sent. A read that fails leaves the
+/// post as posted, with `verified: false`.
+fn read_back(signed: &Signed, p: Platform, v: &mut Map<String, Value>) {
+    let Some(id) = v.get("id").and_then(Value::as_str).map(str::to_string) else {
+        return;
+    };
+    match read_post(signed, p, &id, false) {
+        Ok(post) => {
+            if let Some(u) = post.url {
+                v.insert("url".into(), absolute(&u).into());
+            }
+            if let Some(t) = post.published_at {
+                v.insert("published_at".into(), t.into());
+            }
+            v.insert("verified".into(), true.into());
+        }
+        Err(e) => {
+            v.insert("verified".into(), false.into());
+            v.insert(
+                "warning".into(),
+                format!("posted, but reading it back failed: {}", e.message()).into(),
+            );
+        }
+    }
+}
+
+/// Facebook gives a video's address as a path on www.facebook.com.
+fn absolute(u: &str) -> String {
+    if u.starts_with('/') {
+        format!("https://www.facebook.com{u}")
+    } else {
+        u.to_string()
+    }
+}
+
+fn already_published(p: Platform, container: &str) -> CliError {
+    CliError::Usage(format!("the {} container {container} is already published", p.title()))
+        .with_remedy(format!("`{BIN} posts list --platform {}` shows it", p.name()))
+}
+
+// ---------------------------------------------------------------- publish
+
+fn publish(ctx: &Ctx, a: &PublishArgs) -> Result<(), CliError> {
+    let platform = ctx.need_platform("posts publish")?;
+    if platform == Platform::Facebook {
+        return Err(CliError::Usage(
+            "Facebook has no containers to publish; `posts create --publish-at` schedules a Facebook post".into(),
+        ));
+    }
+    check_id(&a.container, "container")?;
+    if !(1..=60).contains(&a.wait) {
+        return Err(CliError::Usage("--wait is 1 to 60 minutes".into()));
+    }
+    let mut v = Map::new();
+    v.insert("platform".into(), platform.name().into());
+    v.insert("container_id".into(), a.container.clone().into());
+    let prompt = format!("publish container {} on {} now", a.container, platform.title());
+    if a.dry_run {
+        v.insert("status".into(), "dry_run".into());
+        v.insert("dry_run".into(), true.into());
+        v.insert("would".into(), prompt.into());
+        return emit_created(ctx, Value::Object(v));
+    }
+    confirm::gate(&ctx.common, a.force, &prompt)?;
+    let signed = Signed::open(ctx)?;
+    v.insert("dry_run".into(), false.into());
+    let wait = Duration::from_secs(a.wait * 60);
+    match platform {
+        Platform::Instagram => {
+            let (api, s) = signed.graph_page_api()?;
+            let ig = signed.ig_user(&s)?;
+            if wait_ready(&api, platform, &a.container, wait)? == "PUBLISHED" {
+                return Err(already_published(platform, &a.container));
+            }
+            publish_instagram(&api, &ig, &a.container, &mut v)?;
+        }
+        _ => {
+            let (api, s) = signed.threads_api()?;
+            wait_ready(&api, platform, &a.container, wait)?;
+            publish_threads(&api, &s.user_id, &a.container, &mut v)?;
+        }
+    }
+    read_back(&signed, platform, &mut v);
+    emit_created(ctx, Value::Object(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_referral_link_must_say_so() {
+        assert!(undisclosed_referral(
+            "Get the lamp https://shop.example.com/lamp?ref=pixoo"
+        ));
+        assert!(!undisclosed_referral(
+            "Get the lamp (referral link) https://shop.example.com/lamp?ref=pixoo"
+        ));
+        assert!(!undisclosed_referral("#ad https://shop.example.com/lamp?tag=pixoo-20"));
+        assert!(!undisclosed_referral(
+            "A winter cabin https://example.com/designs/cabin"
+        ));
+        assert!(undisclosed_referral("x https://shop.example.com/p?id=1&aff_id=9"));
+    }
+
+    #[test]
+    fn captions_keep_to_each_platform() {
+        assert!(check_caption(Platform::Threads, &"x".repeat(501)).is_err());
+        assert!(
+            check_caption(Platform::Threads, &"\u{1F3A8}".repeat(126)).is_err(),
+            "504 bytes"
+        );
+        assert!(check_caption(Platform::Threads, &"\u{1F3A8}".repeat(125)).is_ok());
+        assert!(check_caption(Platform::Instagram, &"x".repeat(2200)).is_ok());
+        let tags = (0..31).map(|i| format!("#t{i}")).collect::<Vec<_>>().join(" ");
+        assert_eq!(check_caption(Platform::Instagram, &tags).unwrap_err().exit_code(), 2);
+        assert!(check_caption(Platform::Facebook, &tags).is_ok());
+    }
+
+    #[test]
+    fn ids_and_addresses_from_answers() {
+        assert_eq!(
+            absolute("/examplepage/videos/1/"),
+            "https://www.facebook.com/examplepage/videos/1/"
+        );
+        assert_eq!(
+            absolute("https://www.instagram.com/reel/x/"),
+            "https://www.instagram.com/reel/x/"
+        );
+        assert!(id_of(&json!({"id": "17900000000000001"}), "id", "x").is_ok());
+        assert!(id_of(&json!({"id": 17900000000000001u64}), "id", "x").is_ok());
+        assert_eq!(id_of(&json!({"id": "../me"}), "id", "x").unwrap_err().exit_code(), 5);
+    }
+}

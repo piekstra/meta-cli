@@ -1,0 +1,28 @@
+{
+  "data": [
+    {
+      "name": "blue_reels_play_count",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 860
+        }
+      ],
+      "title": "Reel plays",
+      "description": "The number of times the reel started to play.",
+      "id": "300000000000001/video_insights/blue_reels_play_count/lifetime"
+    },
+    {
+      "name": "post_video_avg_time_watched",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 7400
+        }
+      ],
+      "title": "Average time watched",
+      "description": "In milliseconds.",
+      "id": "300000000000001/video_insights/post_video_avg_time_watched/lifetime"
+    }
+  ]
+}

@@ -1,0 +1,114 @@
+# meta's JSON documents
+
+Every command answers `--json` with one document on standard output, its
+`schema` naming it. The social documents are cli-common's `social/v1`
+profile (DESIGN.md §1.8), shared with the TikTok, YouTube and Pixoo CLIs:
+meta builds them with the `pk-cli-social` crate's types and its answered
+rule, and `meta info` declares the profile in `profiles`. Ids are strings.
+Times are RFC 3339 in UTC. Fields beyond the profile's are extras a consumer
+may ignore; the tables mark them.
+
+## Posts
+
+`post-list/v1` is `{schema, items: [Post], warnings?}`; `post/v1` is one Post.
+
+| Field | |
+|---|---|
+| `platform` | `instagram`, `facebook` or `threads` |
+| `id` | the post's id on that platform |
+| `url` | its address, when the platform gives one |
+| `published_at` | when it went out; absent while scheduled or a draft |
+| `scheduled_at` | Facebook: when a scheduled post goes out |
+| `caption` | the caption or text |
+| `kind` | `reel`, `video`, `image`, `carousel`, `text` or `post` |
+| `views`, `likes`, `comments`, `shares`, `saves` | **always present**: a count, or `null` when the platform does not report it for this post or its insights could not be read |
+| `visibility` | Facebook: `draft` for a post that is neither published nor scheduled |
+| `labels`, `title` | never: Meta's posts have neither |
+
+Every other optional field is left out rather than `null`. The counts are
+the platform's own: Facebook's `likes` is its reaction total; Threads'
+`comments` is its reply count and `shares` its reposts plus shares.
+Facebook leaves `shares` out of a post nobody has shared, so meta reports
+0 there; on a Facebook video read on its own, `shares` is `null`.
+
+| Warning code | |
+|---|---|
+| `more-posts` | the list stopped at `--limit` |
+| `insights-missing` | some posts' views could not be read; their counts are `null` |
+| `platform-failed` | one platform failed while others answered; its error is in the message |
+
+## Comments
+
+`comment-list/v1` is `{schema, items: [Comment], warnings?}`, each item a
+top-level comment with its `replies`, oldest first.
+
+| Field | |
+|---|---|
+| `platform`, `post_id`, `comment_id` | where it is |
+| `author`, `author_id` | the commenter; `author` is `someone` when Facebook does not show who |
+| `text`, `created_at`, `url` | as the platform gives them |
+| `likes` | **always present**: a count, or `null` (Threads reports none) |
+| `yours` | written by our account |
+| `answered` | on someone else's comment: whether a reply of ours comes after it in its thread; left out when none does and the thread is `replies_cut`, since ours may be among the replies not sent |
+| `our_reply` | `{comment_id, text, created_at}`: that first reply of ours |
+| `hidden` | extra: present and `true` only for a comment we hid; it never waits for an answer |
+| `replies` | the replies, each a Comment |
+| `replies_cut` | the platform returned only part of the thread |
+
+`comment-unanswered/v1` lists what waits for an answer across the newest
+`--posts` posts: `{schema, posts_checked, unanswered: [Waiting], truncated,
+cut_posts: [post ids], failed_posts: [{post_id, error, platform}],
+failed_platforms?}`, where `platform` in `failed_posts` and
+`failed_platforms: [{platform, error}]` are extras. A Waiting is
+`{platform, post_id, post_url, post, comment_id, author, author_id, text,
+created_at, replies_cut}`; `post` is the post's caption cut to a line. Each
+thread has at most one: the last comment by someone else after our last
+reply in it, leaving out comments we hid. `truncated` is `true` when older
+posts were not read or a thread was cut.
+
+`comment-reply/v1` is `{schema, platform, post_id, comment_id, text,
+dry_run, reply_id, url}` with the extras `already`, `verified` and
+`warning`. `reply_id` is absent on a dry run. `text` is what was sent, with
+the `@author ` prefix when the answer goes to a reply. `already` is `true`
+when the same reply was already there and nothing was sent; `verified` is
+whether the reply showed in the thread when read back. `--like` is refused
+(exit 2) on every platform, so `liked` never appears.
+
+## Writing a post
+
+`post-create/v1` is `{schema, platform, status, dry_run, id, url,
+scheduled_at, caption, video}` with the extras `kind`, `container_id`,
+`published_at`, `video_url`, `topic_tag`, `verified` and `warning`, fields
+without a value left out. `dry_run` is `true` exactly when `status` is
+`dry_run`. `verified` is whether the post was read back after publishing;
+`warning` says why not. `status` is one of:
+
+| Status | |
+|---|---|
+| `published` | out, `url` its address |
+| `scheduled` | Facebook will publish it at `scheduled_at` |
+| `processing` | Facebook took it and finishes it on its own |
+| `draft` | `--hold`: processed and waiting; `posts publish <container_id>` within 24 hours |
+| `dry_run` | checked and not sent: the extras `would`, and the video's `width`, `height` and `seconds` |
+
+## Accounts
+
+`account-list/v1` is `{schema, items: [Account], warnings?}`.
+
+| Field | |
+|---|---|
+| `platform`, `id`, `name`, `handle`, `url` | the account |
+| `followers`, `following`, `posts` | **always present**: a count or `null` (Facebook reports no following; Threads no post count) |
+
+## Sign-in documents
+
+`auth-status/v1`, `auth-login/v1`, `auth-logout` and `auth-set-app` follow
+piekstra-cli/1. `auth-status/v1` adds `platforms: [{platform, signed_in, id,
+account, valid?, expires_at?, error?}]`; `--check` reads each account once
+to fill `valid`.
+
+## Exit codes
+
+0 done; 2 bad input; 3 sign-in missing, expired or short of a permission;
+4 no such post or comment; 5 Meta refused or failed; 6 a write needs
+`--force`. An error is `{"error": {"code", "message", "remedy"?}}`.

@@ -1,0 +1,38 @@
+{
+  "data": [
+    {
+      "name": "views",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 1520
+        }
+      ],
+      "title": "Views",
+      "description": "The number of times the reel was played.",
+      "id": "17900000000000001/insights/views/lifetime"
+    },
+    {
+      "name": "shares",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 14
+        }
+      ],
+      "title": "Shares",
+      "description": "The number of shares of the reel.",
+      "id": "17900000000000001/insights/shares/lifetime"
+    },
+    {
+      "name": "saved",
+      "period": "lifetime",
+      "total_value": {
+        "value": 9
+      },
+      "title": "Saved",
+      "description": "The number of saves of the reel.",
+      "id": "17900000000000001/insights/saved/lifetime"
+    }
+  ]
+}

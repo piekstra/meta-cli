@@ -1,0 +1,30 @@
+{
+  "data": [
+    {
+      "id": "17900000000000001",
+      "caption": "A winter cabin with its own tune #pixelart",
+      "media_type": "VIDEO",
+      "media_product_type": "REELS",
+      "permalink": "https://www.instagram.com/reel/ExAmPlE0001/",
+      "timestamp": "2027-01-05T18:00:00+0000",
+      "like_count": 42,
+      "comments_count": 3
+    },
+    {
+      "id": "17900000000000002",
+      "caption": "The studio desk",
+      "media_type": "IMAGE",
+      "media_product_type": "FEED",
+      "permalink": "https://www.instagram.com/p/ExAmPlE0002/",
+      "timestamp": "2027-01-03T18:00:00+0000",
+      "like_count": 7,
+      "comments_count": 0
+    }
+  ],
+  "paging": {
+    "cursors": {
+      "before": "QVFIUsyntheticbefore",
+      "after": "QVFIUsyntheticafter"
+    }
+  }
+}

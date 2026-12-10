@@ -1,0 +1,64 @@
+{
+  "data": [
+    {
+      "name": "views",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 310
+        }
+      ],
+      "title": "Views",
+      "description": "The number of times your post was viewed.",
+      "id": "18000000000000001/insights/views/lifetime"
+    },
+    {
+      "name": "likes",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 19
+        }
+      ],
+      "title": "Likes",
+      "description": "The number of likes on your post.",
+      "id": "18000000000000001/insights/likes/lifetime"
+    },
+    {
+      "name": "replies",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 2
+        }
+      ],
+      "title": "Replies",
+      "description": "The number of replies on your post.",
+      "id": "18000000000000001/insights/replies/lifetime"
+    },
+    {
+      "name": "reposts",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 1
+        }
+      ],
+      "title": "Reposts",
+      "description": "The number of times your post was reposted.",
+      "id": "18000000000000001/insights/reposts/lifetime"
+    },
+    {
+      "name": "quotes",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 0
+        }
+      ],
+      "title": "Quotes",
+      "description": "The number of times your post was quoted.",
+      "id": "18000000000000001/insights/quotes/lifetime"
+    }
+  ]
+}

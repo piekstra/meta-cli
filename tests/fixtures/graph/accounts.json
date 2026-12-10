@@ -1,0 +1,33 @@
+{
+  "data": [
+    {
+      "access_token": "synthetic-page-token",
+      "category": "Artist",
+      "category_list": [
+        {
+          "id": "1000000000000001",
+          "name": "Artist"
+        }
+      ],
+      "name": "Example Studio",
+      "id": "100000000000001",
+      "tasks": [
+        "ANALYZE",
+        "ADVERTISE",
+        "MODERATE",
+        "CREATE_CONTENT",
+        "MANAGE"
+      ],
+      "instagram_business_account": {
+        "id": "17841400000000001",
+        "username": "example_studio"
+      }
+    }
+  ],
+  "paging": {
+    "cursors": {
+      "before": "QVFIUsyntheticbefore",
+      "after": "QVFIUsyntheticafter"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "status": {
+    "video_status": "ready",
+    "uploading_phase": {
+      "status": "complete",
+      "bytes_transfered": 4096
+    },
+    "processing_phase": {
+      "status": "complete"
+    },
+    "publishing_phase": {
+      "status": "complete",
+      "publish_status": "published",
+      "publish_time": 1799258400
+    }
+  },
+  "id": "300000000000002"
+}

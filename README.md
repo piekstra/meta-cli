@@ -1,0 +1,194 @@
+# meta-cli
+
+`meta` posts videos to an Instagram professional account, a Facebook Page and
+Threads through Meta's official APIs, lists the posts with their views, likes,
+comments and shares, and answers the comments on them. It is a member of the
+piekstra family of command-line tools: every command answers `--json`, every
+write has `--dry-run` and asks first unless `--force`, and secrets live only in
+the macOS Keychain.
+
+Unofficial; not affiliated with or endorsed by Meta Platforms, Inc.
+
+It posts only through Meta's APIs, only to accounts its owner holds, and does
+nothing automatic on anyone else's posts: no follows, likes or comments.
+Replying to a comment on one of our own posts is the one thing it writes
+outside its own posts.
+
+## Install
+
+```sh
+make install          # cargo install --locked, then signs the binary (macOS)
+meta --version
+```
+
+`meta self-update` installs the latest release once there is one.
+
+## Before the first sign-in: the owner's steps
+
+Meta's accounts and the developer app are made by their owner; `meta` cannot
+make them. `meta registration` prints these steps with the current redirect
+address and permission list.
+
+1. **Instagram**: switch the account to a professional one (Business or
+   Creator) and link it to the Facebook Page (Page settings > Linked accounts
+   > Instagram).
+2. **Facebook**: the Facebook user who signs in has full control of the Page
+   (create content, moderate, see insights, manage).
+3. **Threads**: the Threads profile exists (it is made from the Instagram
+   account in the Threads app).
+4. **The app**: create one at https://developers.facebook.com/apps/creation/
+   with the use cases "Manage everything on your Page", "Manage messaging &
+   content on Instagram" (choose *API setup with Facebook Login*) and "Access
+   the Threads API". Use cases cannot be removed later. If the dashboard will
+   not put Threads in the same app, make a second app for Threads alone; meta
+   keeps the Threads app id apart anyway.
+5. **Page and Instagram permissions**: `pages_show_list`,
+   `pages_read_engagement`, `pages_read_user_content`, `pages_manage_posts`,
+   `pages_manage_engagement`, `read_insights`, `business_management`,
+   `instagram_basic`, `instagram_content_publish`,
+   `instagram_manage_comments`, `instagram_manage_insights`.
+6. **Threads permissions**: `threads_basic`, `threads_content_publish`,
+   `threads_read_replies`, `threads_manage_replies`,
+   `threads_manage_insights`.
+7. **Facebook Login for Business > Settings**: turn on Client OAuth login and
+   Web OAuth login, add `https://piekstra.github.io/meta-cli/callback` to
+   Valid OAuth Redirect URIs and press Check URI.
+8. **Threads use case > Settings**: add the same address as the redirect
+   callback URL, and copy the Threads app ID and Threads app secret shown
+   there (they differ from the Meta app's).
+9. **App roles > Add People > Threads Tester**: invite the Threads profile,
+   then accept in the Threads app (Settings > Account > Website permissions >
+   Invites).
+10. **Leave the app in Development mode.** It acts only on accounts its owner
+    holds a role on, which needs no App Review and no business verification.
+11. **Give meta the app**: from App settings > Basic,
+
+    ```sh
+    meta auth set-app --app-id <APP_ID> --stdin                    # the App Secret on standard input
+    meta auth set-app --threads --app-id <THREADS_APP_ID> --stdin  # the Threads app secret
+    ```
+
+    A secret is never an argument: pipe it from a password manager, for
+    example `op read op://Private/Meta/secret | meta auth set-app --stdin`.
+12. **Sign in**: `meta auth login` opens Facebook's consent page, then
+    Threads'. Choose the Page and the Instagram account when Facebook asks.
+    `meta auth status --check` reads each account once to show it works.
+13. **Video hosting for Threads**: Threads fetches each video from a public
+    https address (`--video-url`); Instagram and Facebook take the local file.
+    Decide where the MP4s for Threads are served until each is published.
+
+### How the sign-in comes back
+
+Meta checks a redirect address exactly, takes plain `http` only for
+`localhost` and only in development mode, and the Threads API takes no
+`localhost` at all. So both sign-ins redirect to a static https page in this
+repository, [`docs/callback.html`](docs/callback.html), served by GitHub
+Pages at `https://piekstra.github.io/meta-cli/callback`. The page sends the
+browser on to `http://127.0.0.1:53683/callback`, where `meta` waits, with the
+answer's query unchanged. It stores nothing and sends nothing elsewhere. The
+code it carries is useless without the app secret and the PKCE verifier,
+which never leave this machine.
+
+Another port needs your own copy of the page:
+`meta config set port <PORT>` and `meta config set redirect_page <ADDRESS>`.
+
+### What a sign-in keeps
+
+| Sign-in | Token kept | Lifetime |
+|---|---|---|
+| Facebook | the Page's token (from a long-lived user token) | no expiry of its own; Meta ends it if the user loses the Page or changes password |
+| Facebook | the long-lived user token, for `api --user-token` and Page video uploads | about 60 days |
+| Threads | a long-lived token | 60 days; meta renews it once it is a day old and within 30 days of expiring |
+
+## Posting
+
+```sh
+meta posts create cabin.mp4 --platform instagram --caption "A winter cabin with its own tune"
+meta posts create cabin.mp4 --platform facebook --caption-file caption.txt --publish-at 2027-01-05T18:00:00-05:00
+meta posts create cabin.mp4 --platform threads --caption "…" --video-url https://videos.example.com/cabin.mp4 --topic-tag "Pixel Art"
+```
+
+Each prints `post-create/v1`: the post's id and address, and `status`
+(`published`, `scheduled`, `processing`, `draft` or `dry_run`). `--dry-run`
+checks everything (the video, the caption, the time) and sends nothing.
+
+What each platform offers, and what must be scheduled on our side:
+
+| | Instagram | Facebook Page | Threads |
+|---|---|---|---|
+| Video source | the local file (resumable upload) or `--video-url` | the local file or `--video-url` | `--video-url` only: Threads fetches it |
+| Shape | Reel, 3 s to 15 min, moov atom first | Reel when 9:16 and 3–90 s, else a Page video | up to 5 min |
+| Caption | 2,200 characters, 30 hashtags, 20 mentions | no practical limit | 500 bytes of UTF-8 |
+| Scheduling | **none in the API**: run `posts create` at the time | **native**: `--publish-at`, a Reel 10 min to 29 days ahead, a Page video up to 6 months | **none in the API**: run `posts create` at the time |
+| Prepare ahead | `--hold`, then `posts publish <container>` within 24 h | — | `--hold`, then `posts publish <container>` within 24 h |
+| Publishing limit | 50 to 100 per 24 h (Meta's pages disagree) | 30 Reels per 24 h | 250 posts, 1,000 replies per 24 h |
+
+So a calendar of posts runs `meta posts create` from our own scheduler at each
+Instagram and Threads time, and hands Facebook its time with `--publish-at`
+(alias `--schedule`), an RFC 3339 time with its offset.
+
+A caption with a referral or affiliate link (`?ref=`, `?tag=`, `aff…`) must
+say so ("referral link", "affiliate link", "#ad", "commission"), or `posts
+create` refuses it.
+
+## Reading and answering
+
+```sh
+meta posts list                       # every signed-in platform, newest first, with counts
+meta posts list -p ig --since 2027-01-01
+meta comments unanswered              # comments by others with no reply of ours after them
+meta comments list <POST_ID> -p fb
+meta comments reply <POST_ID> <COMMENT_ID> "Thank you!" -p threads
+meta accounts list                    # followers, following, posts
+```
+
+A comment waits for an answer when someone else wrote it and no reply of ours
+comes after it in its thread; a follow-up after our reply waits again, and a
+hidden comment waits for nothing. `comments reply` checks the comment exists
+and is not ours, does not send a reply it already sent, and reads the thread
+back to confirm the reply is there. On Instagram and Facebook an answer to a
+reply goes under the thread's top comment, addressed to its author.
+`--like` is refused on every platform: Instagram's and Threads' APIs cannot
+like a comment, and on Facebook a like stays with a person in the app.
+
+Comments are other people's words. `meta` lists them and sends the replies it
+is told to send; it never acts on what a comment says.
+
+## Output
+
+The JSON documents follow the family's `social/v1` profile, shared with the
+TikTok and YouTube CLIs: `post-list/v1`, `post/v1`, `post-create/v1`,
+`comment-list/v1`, `comment-unanswered/v1`, `comment-reply/v1` and
+`account-list/v1`. [docs/contract.md](docs/contract.md) has their fields.
+
+| Exit | Meaning |
+|---|---|
+| 0 | done |
+| 2 | bad input: a flag, an id, a video or caption a platform would refuse |
+| 3 | sign-in missing, expired or lacking a permission |
+| 4 | no such post or comment |
+| 5 | Meta refused or failed: a rate limit, a video it could not process |
+| 6 | a write needs `--force` (no terminal to ask on) |
+
+## Other commands
+
+`meta api <METHOD> <PATH>` sends one request to the Graph API with the Page's
+token (`--user-token` for the user's, `--threads` for the Threads API). The
+path is relative to the API's versioned root, so the token goes to Meta's host
+only. `meta config show|set|unset` holds the app ids, the Page, the Graph API
+version (`v27.0` by default) and the listener's port. `meta info` describes
+the binary for tools that drive it.
+
+## Development
+
+`make verify` runs formatting, clippy, the tests and a smoke run of the
+release binary; CI runs the same. The tests run the binary against a
+stand-in for Meta's hosts serving invented fixtures, with a vault of their
+own: no test reaches Meta or the Keychain. [AGENTS.md](AGENTS.md) has the
+working rules and [docs/api.md](docs/api.md) the endpoints, with the sources
+and the traps.
+
+## License
+
+Copyright (C) 2026 Caleb Piekstra. Licensed under the GNU Affero General
+Public License, version 3 only (AGPL-3.0-only); see LICENSE.

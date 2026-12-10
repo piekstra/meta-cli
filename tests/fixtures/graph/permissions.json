@@ -1,0 +1,52 @@
+{
+  "data": [
+    {
+      "permission": "public_profile",
+      "status": "granted"
+    },
+    {
+      "permission": "pages_show_list",
+      "status": "granted"
+    },
+    {
+      "permission": "pages_read_engagement",
+      "status": "granted"
+    },
+    {
+      "permission": "pages_read_user_content",
+      "status": "granted"
+    },
+    {
+      "permission": "pages_manage_posts",
+      "status": "granted"
+    },
+    {
+      "permission": "pages_manage_engagement",
+      "status": "granted"
+    },
+    {
+      "permission": "read_insights",
+      "status": "granted"
+    },
+    {
+      "permission": "business_management",
+      "status": "granted"
+    },
+    {
+      "permission": "instagram_basic",
+      "status": "granted"
+    },
+    {
+      "permission": "instagram_content_publish",
+      "status": "granted"
+    },
+    {
+      "permission": "instagram_manage_comments",
+      "status": "granted"
+    },
+    {
+      "permission": "instagram_manage_insights",
+      "status": "granted"
+    }
+  ]
+}

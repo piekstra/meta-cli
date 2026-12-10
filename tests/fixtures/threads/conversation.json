@@ -1,0 +1,61 @@
+{
+  "data": [
+    {
+      "id": "18100000000000001",
+      "text": "Is the tune from a game?",
+      "username": "example_fan_one",
+      "permalink": "https://www.threads.com/@example_fan_one/post/ExAmPlE0001",
+      "timestamp": "2027-01-05T19:00:00+0000",
+      "is_reply": true,
+      "replied_to": {
+        "id": "18000000000000001"
+      },
+      "root_post": {
+        "id": "18000000000000001"
+      },
+      "hide_status": "NOT_HUSHED",
+      "is_reply_owned_by_me": false,
+      "has_replies": false
+    },
+    {
+      "id": "18100000000000002",
+      "text": "No, written for this one.",
+      "username": "example_studio",
+      "permalink": "https://www.threads.com/@example_studio/post/ExAmPlE0002",
+      "timestamp": "2027-01-05T19:30:00+0000",
+      "is_reply": true,
+      "replied_to": {
+        "id": "18100000000000001"
+      },
+      "root_post": {
+        "id": "18000000000000001"
+      },
+      "hide_status": "NOT_HUSHED",
+      "is_reply_owned_by_me": true,
+      "has_replies": false
+    },
+    {
+      "id": "18100000000000003",
+      "text": "So cozy",
+      "username": "example_fan_two",
+      "permalink": "https://www.threads.com/@example_fan_two/post/ExAmPlE0003",
+      "timestamp": "2027-01-06T07:00:00+0000",
+      "is_reply": true,
+      "replied_to": {
+        "id": "18000000000000001"
+      },
+      "root_post": {
+        "id": "18000000000000001"
+      },
+      "hide_status": "NOT_HUSHED",
+      "is_reply_owned_by_me": false,
+      "has_replies": false
+    }
+  ],
+  "paging": {
+    "cursors": {
+      "before": "BEFORE_CURSOR",
+      "after": "AFTER_CURSOR"
+    }
+  }
+}

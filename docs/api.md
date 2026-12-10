@@ -1,0 +1,213 @@
+# Meta's APIs as meta uses them
+
+Read December 2026, from Meta's developer documentation; no Meta account or
+app existed yet, so nothing here has been checked against a live answer.
+The points marked **unverified** are where the documentation is thin or
+contradicts itself. Check each on the first real sign-in and post, and
+correct this file and the fixtures with what Meta actually answers.
+
+| Surface | Host | Sign-in | Used for |
+|---|---|---|---|
+| Graph API v27.0 | `graph.facebook.com` | Facebook Login (for Business), the Page's token | Page posts and Reels, Instagram Reels, both platforms' comments and counts |
+| Graph video host | `graph-video.facebook.com` | the Page's token | Page videos (`/{page}/videos`) |
+| Upload host | `rupload.facebook.com` | `Authorization: OAuth <token>` | Instagram and Facebook Reel video bytes |
+| Threads API v1.0 | `graph.threads.com` | Threads' own OAuth, its own app id and secret | Threads posts, replies and counts |
+
+The Graph API version is `v27.0` (`meta config set graph_version` changes
+it); Meta supports a version for about two years.
+
+## Answers and errors
+
+- Lists are `{"data": [...], "paging": {"cursors": {"after"}, "next"}}`.
+  meta reads the next page with `after` on its own path and never follows
+  `paging.next`, which carries the token in its query.
+- Errors are `{"error": {"message", "type", "code", "error_subcode",
+  "fbtrace_id"}}`. **An error can arrive inside HTTP 200**; `src/graph.rs`
+  checks every body.
+
+| Code | Meaning | Exit |
+|---|---|---|
+| 190, 102 | token expired or revoked | 3, `auth login` |
+| 10, 200–299 | a permission missing | 3, the permission named |
+| 4, 17, 32, 613, 80001–80014 | a rate limit (app, user, Page, custom, business use case) | 5, after honoring `Retry-After` up to a limit |
+| 100 with subcode 33 | no such object, or no access to it | 4 |
+| 100, 368, 9004, 9007, 2207001–2207999 | a write refused: a bad parameter, a blocked action, a media fetch, an Instagram publishing rule | 5 |
+
+An answer of HTTP 500, 502, 503 or 504 is tried up to three times in all,
+and a 429 or a rate-limit code only when Meta marks it `is_transient` or
+sends `Retry-After`.
+
+## Facebook Login
+
+- Dialog: `https://www.facebook.com/v27.0/dialog/oauth` with `client_id`,
+  `redirect_uri`, `state`, `response_type=code`, and `scope`
+  comma-separated, or `config_id` for Facebook Login for Business
+  (`meta config set config_id`).
+- PKCE: cli-common's flow always sends `code_challenge` (S256). Facebook
+  Login documents PKCE for its own SDKs; **unverified** that the manual
+  flow accepts and checks it. The app secret goes with every exchange
+  either way.
+- Code exchange: `POST https://graph.facebook.com/v27.0/oauth/access_token`
+  with `client_id`, `client_secret`, `redirect_uri`, `code`,
+  `code_verifier`. The documentation shows a GET with the secret in the
+  query; meta POSTs a form so no secret is in an address. **Unverified**
+  that the endpoint takes POST.
+- Long-lived user token: `fb_exchange_token` on the same endpoint (also
+  POSTed), about 60 days.
+- `GET /me/accounts?fields=id,name,access_token,tasks,instagram_business_account{id,username}`:
+  each Page's token, which has **no expiry of its own** when it comes from a
+  long-lived user token, and the Instagram professional account linked to
+  the Page. `auth login --page` picks one by id or name.
+- `GET /me/permissions`: what was granted; `auth login` names what is
+  missing.
+- Redirect URIs are matched exactly, and Meta takes plain `http` only for
+  `localhost` in development mode. meta registers
+  `https://piekstra.github.io/meta-cli/callback`, which forwards to
+  `http://127.0.0.1:53683/callback` (`docs/callback.html`).
+- Token endpoint errors come in three shapes: the Graph error object,
+  Threads' flat `{error_message, error_type, code}`, and OAuth's
+  `{error, error_description}`. `token_answer` in `src/commands/auth.rs`
+  reads all three.
+
+## Threads sign-in
+
+- Authorize: `https://threads.com/oauth/authorize` with `client_id` (the
+  **Threads** app id, which differs from the Meta app's), `redirect_uri`,
+  `scope` comma-separated, `response_type=code`, `state`.
+- **Threads takes no `localhost` redirect at all**, so the https
+  forwarding page is required, not a convenience.
+- Code exchange: `POST https://graph.threads.com/oauth/access_token`,
+  form-encoded. The answer's `user_id` is a JSON **number**; meta reads it as
+  a number or a string.
+- Long-lived: `GET /access_token?grant_type=th_exchange_token&client_secret=…&access_token=…`
+  (60 days). Renewal: `GET /refresh_access_token?grant_type=th_refresh_token&access_token=…`,
+  only once the token is a day old. Both are GETs with the secret or token
+  in the query, as Meta defines them; meta sends them only to
+  graph.threads.com over https.
+- An app in development mode reaches only Threads profiles invited as
+  Threads Testers, which must accept the invite in the Threads app.
+
+## Instagram Reels
+
+1. `POST /{ig-user}/media` with `media_type=REELS`, `caption`,
+   `share_to_feed`, optionally `cover_url` and `thumb_offset`, and either
+   `upload_type=resumable` or `video_url`. Answers `{id}`, the container,
+   and with `resumable` a `uri`.
+2. The bytes: `POST https://rupload.facebook.com/ig-api-upload/v27.0/{container}`
+   with headers `Authorization: OAuth <token>`, `offset: 0` and
+   `file_size: <bytes>`, the file as the body. Answers `{"success": true}`
+   or `{"debug_info": {"type", "message"}}`. meta builds this address
+   itself and **never sends the token to the `uri` in the answer**.
+3. Poll `GET /{container}?fields=status_code,status` every 10 seconds until
+   `FINISHED`; `ERROR` and `EXPIRED` end it (exit 5 with `status`). A
+   container expires after 24 hours.
+4. `POST /{ig-user}/media_publish` with `creation_id`. The answer is the
+   media id. **An answer can carry `config_issue`** instead; meta reports
+   it as a warning.
+5. Read the post back (`GET /{media}` with the list's fields) for its
+   `permalink` and time; a failed read leaves `verified: false`.
+
+Limits: 3 s to 15 min, at most 1920 px wide, 23–60 fps, H.264 or HEVC, AAC,
+**the moov atom first** (`ffmpeg -movflags +faststart`), 300 MB. Caption
+2,200 characters, 30 hashtags, 20 @-mentions. Publishing: 50 posts per 24
+hours in one page of the documentation and 100 in another,
+`GET /{ig-user}/content_publishing_limit` says which. **No scheduling** in
+the API.
+
+Insights: `GET /{media}/insights?metric=views,shares,saved` (`views`
+replaced `plays` and `ig_reels_aggregated_all_plays_count` in 2025). Values
+are under `values[0].value` or `total_value.value`; meta reads both. Likes
+and comments are the media's `like_count` and `comments_count`.
+
+Comments: `GET /{media}/comments?fields=id,text,timestamp,username,like_count,hidden,from{id,username},replies{…}`.
+Replies are one level deep. A reply: `POST /{comment}/replies` with
+`message`; it must go to a top-level comment, so meta answers a reply under
+its top comment with `@author ` in front.
+
+## Facebook Page Reels
+
+1. `POST /{page}/video_reels` with `upload_phase=start`. Answers
+   `{video_id, upload_url}`.
+2. `POST https://rupload.facebook.com/video-upload/v27.0/{video_id}` with
+   `Authorization: OAuth <page token>`, `offset: 0`, `file_size`, the bytes;
+   or with a `file_url: <https address>` header and no body.
+   **Unverified**: the documentation's upload address carries a version
+   that differs between pages; meta uses its configured version.
+3. `POST /{page}/video_reels` with `upload_phase=finish`, `video_id`,
+   `description`, and `video_state=PUBLISHED`, or `video_state=SCHEDULED`
+   with `scheduled_publish_time` (Unix seconds, 10 minutes to 29 days
+   ahead). Answers `{"success": true}`.
+4. Poll `GET /{video}?fields=status` until `status.video_status` is
+   `ready` and the publishing phase `complete`. **Unverified**: pages
+   spell it `complete` and `completed`; meta takes both.
+
+Limits: 9:16, 3 to 90 seconds, at least 540×960, 30 Reels per Page per 24
+hours. The Reel's address is `permalink_url`; when the read-back has none,
+meta uses `https://www.facebook.com/reel/{video_id}/`.
+
+## Facebook Page videos
+
+`POST https://graph-video.facebook.com/v27.0/{page}/videos` with
+`description`, `published=true` (or `published=false` with
+`scheduled_publish_time` up to 6 months ahead), and `file_url`, or the
+handle of a resumable upload session as `fbuploader_video_file_chunk`:
+
+1. `POST /{app_id}/uploads` with `file_name`, `file_length`, `file_type`,
+   **with the user token** (the session belongs to the app and the user, not
+   the Page). Answers `{id: "upload:…"}`.
+2. `POST /upload:…` with `Authorization: OAuth <user token>`,
+   `file_offset: 0` and the bytes. Answers `{h}`, the handle.
+
+**Unverified**: that `/videos` takes the handle in
+`fbuploader_video_file_chunk`; the documentation shows it for Reels on
+Pages and for ads, and shows `file_url` for Page videos.
+
+`meta` chooses a Reel for a 9:16 video of 3 to 90 seconds and a Page video
+otherwise; `--facebook-as` overrides.
+
+## Facebook reads
+
+- `GET /{page}/posts?fields=…,reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0),shares,attachments{media_type,target{id}}`.
+  `shares` is **absent at zero**. A Reel's post has an attachment whose
+  `target.id` is the video.
+- Views: `GET /{video}/video_insights`, the first of
+  `blue_reels_play_count`, `fb_reels_total_plays` and `total_video_views`
+  that the answer holds. **Unverified** which names a Page Reel answers.
+- A post id is `{page}_{post}`; a video id has no `_`, so `posts get`
+  reads an id without one as a video.
+- Comments: `GET /{post}/comments?filter=toplevel&fields=…,comments{…}`.
+  `from` is **absent** for a commenter who has not granted the app access
+  (most of them, in development mode); meta shows them as `someone`.
+- A reply: `POST /{comment}/comments` with `message`.
+
+## Threads
+
+- Video post: `POST /{user}/threads` with `media_type=VIDEO`,
+  **`video_url` (no upload: Threads fetches it)**, `text`, and optionally
+  `topic_tag` (no `.` or `&`). Poll `GET /{container}?fields=status,error_message`
+  until `FINISHED`; `ERROR` carries reasons such as
+  `FAILED_DOWNLOADING_VIDEO`. Then `POST /{user}/threads_publish` with
+  `creation_id`, and read back `permalink`.
+- Text is at most 500, **counted in UTF-8 bytes** for emoji; meta counts
+  bytes. Video up to 5 minutes. 250 posts and 1,000 replies per 24 hours.
+  **No scheduling.**
+- Posts: `GET /me/threads?fields=id,media_product_type,media_type,permalink,username,text,timestamp,shortcode,is_quote_post`.
+  Our replies in other people's conversations are listed too; meta drops
+  them.
+- Insights: `GET /{post}/insights?metric=views,likes,replies,reposts,quotes,shares`.
+  Profile: `GET /me/threads_insights?metric=followers_count`.
+- Replies: `GET /{post}/conversation?reverse=false&fields=…`, the whole
+  tree flat, each with `replied_to` and `is_reply_owned_by_me`; meta
+  rebuilds the threads from `replied_to`.
+- A reply: a `TEXT` container with `reply_to_id`, then `threads_publish`.
+
+## The sign-in redirect page
+
+`docs/callback.html`, served by GitHub Pages from this repository's `docs/`
+on `main`. It runs one inline script, allowed by its hash in the page's
+Content Security Policy, that calls
+`location.replace("http://127.0.0.1:53683/callback" + location.search)`
+when the query has `code` or `error`. A change to the script changes its
+hash: recompute it (`openssl dgst -sha256 -binary | base64` over the exact
+text between the tags) or the browser refuses to run it.
+`tests/cli_surface.rs` checks that the page forwards to the default port.

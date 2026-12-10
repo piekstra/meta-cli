@@ -1,0 +1,14 @@
+{
+  "data": [
+    {
+      "name": "followers_count",
+      "period": "day",
+      "title": "followers_count",
+      "description": "The number of followers on the profile.",
+      "total_value": {
+        "value": 56
+      },
+      "id": "17841400000000009/insights/followers_count/day"
+    }
+  ]
+}
