@@ -7,6 +7,10 @@
 //! container's 24 hours. A Facebook Page schedules natively: a Reel through
 //! `video_reels` (start, upload, finish with `scheduled_publish_time`), a
 //! Page video through `videos` with `published=false`.
+//!
+//! Threads fetches its video from an address. Without --video-url, meta
+//! puts the file in the owner's public R2 bucket first (`crate::r2`) and
+//! gives Threads the object's public address.
 
 use std::io::Read;
 use std::path::Path;
@@ -15,17 +19,18 @@ use std::time::{Duration, Instant};
 use pk_cli_core::transport::require_secure_url;
 use pk_cli_core::{confirm, output, CliError, Paged};
 use pk_cli_http::BlockingTransport;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use super::setup::strip_nulls;
 use super::sources::Signed;
 use super::{check_id, to_json, Ctx};
 use crate::cli::{CreateArgs, FacebookKind, GetArgs, ListArgs, PostsCmd, PublishArgs};
+use crate::config::R2Settings;
 use crate::dto::{one_line, Post, PostCreate};
 use crate::graph::{Api, Which, REFUSED};
 use crate::mp4::{self, VideoInfo};
 use crate::platform::Platform;
-use crate::{facebook, instagram, store, threads, time, upload, BIN};
+use crate::{facebook, instagram, r2, store, threads, time, upload, BIN};
 
 /// Between two reads of a container's or a video's processing state.
 const POLL: Duration = Duration::from_secs(10);
@@ -367,11 +372,21 @@ struct Plan {
     video: String,
     info: VideoInfo,
     video_url: Option<String>,
+    /// Threads without --video-url: the R2 bucket the file goes in first.
+    hosting: Option<HostPlan>,
     publish_at: Option<u64>,
     facebook_as: Option<FacebookKind>,
     topic_tag: Option<String>,
     hold: bool,
     wait: Duration,
+}
+
+/// Where a Threads video will be put: the bucket, and the key and public
+/// address the file's content gives it.
+struct HostPlan {
+    settings: R2Settings,
+    key: String,
+    url: String,
 }
 
 impl Plan {
@@ -388,7 +403,7 @@ impl Plan {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| self.video.clone());
         let place = self.platform.title();
-        match (self.hold, self.publish_at) {
+        let said = match (self.hold, self.publish_at) {
             (true, _) => format!("upload {what} to {place} as a {} and hold it unpublished", self.kind()),
             (_, Some(t)) => format!(
                 "schedule {what} on {place} as a {} for {}",
@@ -396,6 +411,10 @@ impl Plan {
                 time::from_unix(t)
             ),
             _ => format!("publish {what} to {place} as a {} now", self.kind()),
+        };
+        match &self.hosting {
+            Some(h) => format!("{said}, from R2 at {}", h.url),
+            None => said,
         }
     }
 }
@@ -466,6 +485,7 @@ fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
     }
     let secs = info.duration;
     let mut facebook_as = None;
+    let mut hosting = None;
     match platform {
         Platform::Instagram => {
             if !(3.0..=900.0).contains(&secs) {
@@ -484,14 +504,22 @@ fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
             }
         }
         Platform::Threads => {
-            if a.video_url.is_none() {
-                return Err(CliError::Usage(
-                    "Threads fetches the video itself: give --video-url, a public https address serving this file"
-                        .into(),
-                ));
-            }
             if secs > 300.0 {
                 return Err(bad(format!("{secs:.1} s; a Threads video is at most 5 minutes")));
+            }
+            if a.video_url.is_none() {
+                let Some(settings) = ctx.config()?.r2 else {
+                    return Err(CliError::Usage(
+                        "Threads fetches the video itself: give --video-url, a public https address serving \
+                         this file, or set up R2 hosting so meta puts it there"
+                            .into(),
+                    )
+                    .with_remedy(super::hosting::set_r2_hint()));
+                };
+                let (ext, _) = r2::file_type(&a.video);
+                let key = r2::Fingerprint::of_file(&a.video)?.key(ext);
+                let url = r2::public_url(&settings, &key);
+                hosting = Some(HostPlan { settings, key, url });
             }
         }
         Platform::Facebook => {
@@ -538,6 +566,7 @@ fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
         video: shown,
         info,
         video_url: a.video_url.clone(),
+        hosting,
         publish_at,
         facebook_as,
         topic_tag: a.topic_tag.as_deref().map(|t| t.trim().to_string()),
@@ -652,6 +681,10 @@ fn base(plan: &Plan, status: &str, dry_run: bool) -> Map<String, Value> {
     v.insert("video".into(), plan.video.clone().into());
     if let Some(u) = &plan.video_url {
         v.insert("video_url".into(), u.clone().into());
+    }
+    if let Some(h) = &plan.hosting {
+        v.insert("video_url".into(), h.url.clone().into());
+        v.insert("hosted".into(), json!({"provider": "r2", "key": h.key, "url": h.url}));
     }
     if let Some(t) = &plan.topic_tag {
         v.insert("topic_tag".into(), t.clone().into());
@@ -792,9 +825,17 @@ fn publish_instagram(
 
 fn threads_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, CliError> {
     let (api, s) = signed.threads_api()?;
+    let hosted = match &plan.hosting {
+        Some(h) => Some(host_on_r2(ctx, signed, plan, h)?),
+        None => None,
+    };
+    let video_url = match &hosted {
+        Some(h) => h.url.clone(),
+        None => plan.video_url.clone().unwrap_or_default(),
+    };
     let mut form = vec![
         ("media_type", "VIDEO".to_string()),
-        ("video_url", plan.video_url.clone().unwrap_or_default()),
+        ("video_url", video_url.clone()),
         ("text", plan.caption.clone()),
     ];
     if let Some(t) = &plan.topic_tag {
@@ -805,6 +846,13 @@ fn threads_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, CliE
     ctx.note("Threads is fetching and processing the video.");
     wait_ready(&api, Platform::Threads, &container, plan.wait)?;
     let mut v = base(plan, "draft", false);
+    if let Some(h) = &hosted {
+        v.insert("video_url".into(), video_url.into());
+        v.insert(
+            "hosted".into(),
+            json!({"provider": "r2", "key": h.key, "url": h.url, "uploaded": h.uploaded}),
+        );
+    }
     v.insert("container_id".into(), container.clone().into());
     if plan.hold {
         return Ok(Value::Object(v));
@@ -812,6 +860,32 @@ fn threads_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, CliE
     publish_threads(&api, &s.user_id, &container, &mut v)?;
     read_back(signed, Platform::Threads, &mut v);
     Ok(Value::Object(v))
+}
+
+/// Put the video in the R2 bucket (unless it holds it already) and check
+/// its public address, before Threads is asked to fetch it. Reads the
+/// bucket's token from the vault.
+fn host_on_r2(ctx: &Ctx, signed: &Signed, plan: &Plan, h: &HostPlan) -> Result<r2::Hosted, CliError> {
+    let creds = signed.store.r2()?.ok_or_else(super::hosting::no_token)?;
+    let bucket = r2::Bucket::new(
+        &signed.transport,
+        signed.hosts.r2_endpoint(&h.settings.account_id),
+        &h.settings,
+        &creds,
+    );
+    let bytes = read_video(&plan.video)?;
+    let hosted = r2::host_video(
+        &bucket,
+        |url| signed.hosts.public(url),
+        Path::new(&plan.video),
+        bytes,
+        |m| ctx.note(m),
+    )?;
+    ctx.note(format!(
+        "{} serves the video; Threads fetches it from there.",
+        hosted.url
+    ));
+    Ok(hosted)
 }
 
 fn publish_threads(
@@ -1193,7 +1267,6 @@ mod tests {
         let keys: Vec<&str> = doc.extra.keys().map(String::as_str).collect();
         assert_eq!(keys, ["kind", "width", "height", "seconds", "would"]);
     }
-    use serde_json::json;
 
     #[test]
     fn a_referral_link_must_say_so() {

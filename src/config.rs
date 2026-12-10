@@ -3,7 +3,9 @@
 //! The app ids are configuration, never code: the owner creates their own
 //! Meta app (`meta registration`). Its secrets are kept in the vault (`auth
 //! set-app --stdin`), never here. The accounts a sign-in reached are kept
-//! here too, so `auth status` answers without reading the Keychain.
+//! here too, so `auth status` answers without reading the Keychain, and so
+//! is the R2 bucket for Threads videos without its API token, so `hosting
+//! status` does too.
 
 use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
@@ -66,6 +68,24 @@ pub struct Config {
     pub threads_user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads_username: Option<String>,
+
+    /// Set by `hosting set-r2`: the R2 bucket a Threads video is put in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2: Option<R2Settings>,
+}
+
+/// The public Cloudflare R2 bucket meta puts each Threads video in, for
+/// Threads to fetch (`hosting set-r2`). The bucket's API token is in the
+/// vault, never here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct R2Settings {
+    /// The Cloudflare account id: 32 hex digits, the first label of the S3
+    /// endpoint `https://<account_id>.r2.cloudflarestorage.com`.
+    pub account_id: String,
+    pub bucket: String,
+    /// The bucket's public address, its r2.dev address or a custom domain,
+    /// with no trailing `/`: an object `k` is at `<public_url>/k`.
+    pub public_url: String,
 }
 
 impl Config {
@@ -176,9 +196,95 @@ pub fn check_graph_version(v: &str) -> Result<(), CliError> {
     }
 }
 
+/// A Cloudflare account id: 32 hex digits, kept in lower case.
+pub fn check_r2_account_id(id: &str) -> Result<String, CliError> {
+    let id = id.trim();
+    if id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(id.to_ascii_lowercase())
+    } else {
+        Err(CliError::Usage(
+            "--account-id is the Cloudflare account id: 32 hex digits (R2's Overview shows it)".into(),
+        ))
+    }
+}
+
+/// An R2 bucket name: 3 to 63 lower-case letters, digits and hyphens, not
+/// starting or ending with a hyphen.
+pub fn check_r2_bucket(name: &str) -> Result<String, CliError> {
+    let name = name.trim();
+    let ok = (3..=63).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    if ok {
+        Ok(name.to_string())
+    } else {
+        Err(CliError::Usage(
+            "--bucket is an R2 bucket name: 3 to 63 lower-case letters, digits and hyphens".into(),
+        ))
+    }
+}
+
+/// A bucket's public address: `https://` and a host name, nothing after it
+/// but an optional `/`, which is dropped.
+pub fn check_r2_public_url(url: &str) -> Result<String, CliError> {
+    let url = url.trim();
+    let host = url
+        .strip_prefix("https://")
+        .map(|h| h.strip_suffix('/').unwrap_or(h))
+        .unwrap_or("");
+    let ok = host.contains('.')
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && host
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
+    if ok {
+        Ok(format!("https://{host}"))
+    } else {
+        Err(CliError::Usage(
+            "--public-url is the bucket's public https address with no path: its r2.dev address \
+             (https://pub-<hash>.r2.dev) or a custom domain"
+                .into(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r2_settings_are_checked() {
+        assert_eq!(
+            check_r2_account_id("ABCDEFABCDEFABCDABCDEFABCDEFABCD").unwrap(),
+            "abcdefabcdefabcdabcdefabcdefabcd"
+        );
+        assert!(check_r2_account_id("0123").is_err());
+        assert_eq!(check_r2_bucket("example-videos").unwrap(), "example-videos");
+        for bad in ["ab", "-videos", "videos-", "Videos", "my_videos"] {
+            assert!(check_r2_bucket(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            check_r2_public_url("https://pub-abcdef.r2.dev/").unwrap(),
+            "https://pub-abcdef.r2.dev"
+        );
+        assert_eq!(
+            check_r2_public_url("https://videos.example.com").unwrap(),
+            "https://videos.example.com"
+        );
+        for bad in [
+            "http://videos.example.com",
+            "https://videos.example.com/threads",
+            "https://videos.example.com?x=1",
+            "https://user@videos.example.com",
+            "https://localhost",
+        ] {
+            assert!(check_r2_public_url(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn set_checks_each_key() {

@@ -174,7 +174,7 @@ pub fn info(ctx: &Ctx) -> Result<(), CliError> {
                  {BIN} auth set-app --threads --app-id <ID> --stdin; {BIN} auth login"
             )),
         },
-        &["auth", "accounts", "posts", "comments", "api", "config"],
+        &["auth", "accounts", "posts", "comments", "api", "config", "hosting"],
     )
     .with_profiles(&[pk_cli_social::PROFILE])
     .with_build(pk_cli_core::build_info!());
@@ -187,6 +187,7 @@ pub fn info(ctx: &Ctx) -> Result<(), CliError> {
     });
     v["app_configured"] = cfg.app_id.is_some().into();
     v["threads_app_configured"] = cfg.threads_app_id.is_some().into();
+    v["hosting_configured"] = cfg.r2.is_some().into();
     v["platforms"] = json!(["instagram", "facebook", "threads"]);
     output::json(&v);
     Ok(())

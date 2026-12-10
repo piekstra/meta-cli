@@ -12,6 +12,8 @@ pub mod graph;
 pub mod instagram;
 pub mod mp4;
 pub mod platform;
+pub mod r2;
+pub mod sigv4;
 pub mod store;
 pub mod threads;
 pub mod time;

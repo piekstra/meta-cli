@@ -657,7 +657,7 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
                 println!("{}", said(threads_deleted, "Threads"));
             }
             if a.forget {
-                println!("The app secrets and the vault's key are removed too.");
+                println!("The app secrets, the R2 token and the vault's key are removed too.");
             }
         },
     );
