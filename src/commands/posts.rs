@@ -666,7 +666,7 @@ fn emit_created(ctx: &Ctx, v: Value) -> Result<(), CliError> {
     let Value::Object(mut m) = strip_nulls(v) else {
         return Err(CliError::Upstream("post-create is not an object".into()));
     };
-    let mut take = |k: &str| m.remove(k).and_then(|v| v.as_str().map(str::to_string));
+    let mut take = |k: &str| m.shift_remove(k).and_then(|v| v.as_str().map(str::to_string));
     let mut doc = PostCreate::new(
         &take("platform").unwrap_or_default(),
         &take("status").unwrap_or_default(),
@@ -676,7 +676,7 @@ fn emit_created(ctx: &Ctx, v: Value) -> Result<(), CliError> {
     doc.scheduled_at = take("scheduled_at");
     doc.caption = take("caption");
     doc.video = take("video");
-    m.remove("dry_run");
+    m.shift_remove("dry_run");
     doc.extra = m;
     output::emit(ctx.json(), "post-create", to_json(&doc)?, |v| {
         let place = v["platform"].as_str().unwrap_or("-");

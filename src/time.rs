@@ -98,6 +98,6 @@ mod tests {
     #[test]
     fn publish_at_needs_an_offset() {
         assert_eq!(parse_publish_at("2027-01-15T03:00:00-05:00").unwrap(), 1_800_000_000);
-        assert_eq!(parse_publish_at("2027-01-15 03:00").unwrap_err().exit_code(), 2);
+        assert_eq!(parse_publish_at("2027-01-15T03:00:00").unwrap_err().exit_code(), 2);
     }
 }
