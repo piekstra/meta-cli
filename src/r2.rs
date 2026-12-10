@@ -356,9 +356,10 @@ pub enum Lifecycle {
 }
 
 /// The fewest `Expiration` days of the enabled rules in a
-/// `LifecycleConfiguration` that cover `key_prefix`: a rule's prefix (in its
-/// `Filter` or on its own) is empty or begins it, and it filters on nothing
-/// else. A rule limited by a tag or an object size may leave a video, so it
+/// `LifecycleConfiguration` that cover every key under `key_prefix`: the
+/// rule's prefix (in its `Filter` or on its own) is empty or a leading part
+/// of `key_prefix`, and it filters on nothing else. A rule on a longer
+/// prefix, or limited by a tag or an object size, may leave a video, so it
 /// does not count.
 pub fn expiry_days(xml: &str, key_prefix: &str) -> Option<u64> {
     xml.split("<Rule>")
@@ -634,6 +635,11 @@ mod tests {
             Some(2)
         );
         assert_eq!(expiry_days(&xml(&[rule("other/", "Enabled", 1)]), KEY_PREFIX), None);
+        assert_eq!(expiry_days(&xml(&[rule("thr", "Enabled", 1)]), KEY_PREFIX), Some(1));
+        assert_eq!(
+            expiry_days(&xml(&[rule("threads/2027/", "Enabled", 1)]), KEY_PREFIX),
+            None
+        );
         assert_eq!(expiry_days(&xml(&[rule("", "Disabled", 1)]), KEY_PREFIX), None);
         assert_eq!(
             expiry_days(

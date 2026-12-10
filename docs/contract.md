@@ -129,7 +129,7 @@ present only when one is set. `configured` is whether the bucket is set and
 its token stored; neither reads the Keychain. `--check` adds `valid` and,
 when it fails, `error`; `lifecycle` (`expires`, `none` or `unreadable`) and,
 when `expires`, `lifecycle_days`, the fewest days after which an enabled rule
-deletes objects under `threads/`; `warnings: [{code, message}]` with
+that covers every object under `threads/` deletes them; `warnings: [{code, message}]` with
 `no-lifecycle-rule` or `lifecycle-unreadable`, which leave `valid` true and
 the exit 0; and when the bucket holds a video, `public_checked` (that
 video's public address) and `public_ok`. `hosting-set-r2/v1` is the same

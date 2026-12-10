@@ -238,9 +238,11 @@ yet. The points marked **unverified** are to check on the first real post.
   `Size` is exit 5.
 - `GET /<bucket>?lifecycle=` (GetBucketLifecycleConfiguration):
   `hosting status --check` reads the rules and reports the fewest
-  `Expiration` `Days` of an enabled rule whose prefix is empty or begins
-  `threads/`. A rule also limited by a tag or an object size does not count,
-  since it may leave a video. 404 `NoSuchLifecycleConfiguration` means none. R2 gives a new
+  `Expiration` `Days` of an enabled rule that covers every key under
+  `threads/`: its prefix is empty or a leading part of `threads/`, and it
+  filters on no tag or object size. A rule on a longer prefix
+  (`threads/2027/`) or with such a filter may leave a video, so it does not
+  count. 404 `NoSuchLifecycleConfiguration` means none. R2 gives a new
   bucket a rule that only aborts unfinished multipart uploads, which deletes
   nothing. **Unverified**: whether an Object Read & Write token may read the
   rules (they are bucket settings); meta takes any refusal as "could not
