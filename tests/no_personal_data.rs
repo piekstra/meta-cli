@@ -288,7 +288,7 @@ fn the_scanner_flags_real_shapes_and_passes_dummies() {
         format!("claim {}", 7_342_918),
         format!("bad{} is not a digest", 1_234_567),
         format!("account {}", 1_000_000_000_000_000_000u64 + 123_456_789),
-        format!("media {}", 17_841_405_822_304_914u64),
+        format!("media {}", 17_000_000_000_000_000u64 + 123_456_789_012),
     ] {
         assert!(!scan_line(&real).is_empty(), "missed: {real}");
     }
