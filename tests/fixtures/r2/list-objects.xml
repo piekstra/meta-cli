@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>example-threads-videos</Name><Contents><Key>threads/0000000000000001.mp4</Key><Size>1</Size><LastModified>2027-01-05T18:00:00.000Z</LastModified><ETag>"93b885adfe0da089cdf634904fd59f71"</ETag><StorageClass>STANDARD</StorageClass></Contents><IsTruncated>false</IsTruncated><MaxKeys>1</MaxKeys><Prefix>threads/</Prefix><KeyCount>1</KeyCount></ListBucketResult>

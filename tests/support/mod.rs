@@ -1,13 +1,17 @@
 //! What the black-box tests share: the binary, a hermetic environment for
-//! it, and a stand-in for Meta's hosts serving the invented fixtures.
+//! it, and a stand-in for Meta's hosts and Cloudflare R2's serving the
+//! invented fixtures.
 //!
 //! The binary runs with `META_KEYCHAIN_SERVICE` set, so it keeps its vault
 //! key in a file under the test's own config directory and never reads the
-//! real Keychain, and with `META_TEST_ROOT` pointing every Meta host at the
-//! stand-in on 127.0.0.1. No test reaches Meta.
+//! real Keychain, and with `META_TEST_ROOT` pointing every Meta host, R2's
+//! S3 endpoint (`/r2/<account>/…`) and the bucket's public address
+//! (`/public/<host>/…`) at the stand-in on 127.0.0.1. No test reaches Meta
+//! or Cloudflare.
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -26,6 +30,11 @@ pub const REDIRECT: &str = "https://piekstra.github.io/meta-cli/callback";
 pub const PAGE: &str = "100000000000001";
 pub const IG: &str = "17841400000000001";
 pub const THREADS_USER: &str = "17841400000000009";
+pub const R2_ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+pub const R2_BUCKET: &str = "example-threads-videos";
+pub const R2_PUBLIC: &str = "https://pub-fedcba9876543210fedcba9876543210.r2.dev";
+pub const R2_KEY_ID: &str = "abcdef0123456789abcdef0123456789";
+pub const R2_SECRET: &str = "syntheticRtwoSecretAccessKeyForTests";
 
 /// The binary: this build's, or with `META_TEST_BIN` an installed one, so a
 /// release is checked through the same commands and error paths.
@@ -59,11 +68,14 @@ pub fn fixture(name: &str) -> Value {
 #[derive(Clone, Debug)]
 pub struct Req {
     pub method: String,
+    /// The request target as sent: the path and query, still encoded.
+    pub target: String,
     pub path: String,
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub body_len: usize,
+    pub bytes: Vec<u8>,
 }
 
 impl Req {
@@ -125,6 +137,58 @@ pub struct State {
     pub threads_fetch_fails: bool,
     /// The upload host refuses the bytes.
     pub upload_fails: bool,
+    /// The R2 bucket's objects by key.
+    pub objects: BTreeMap<String, Object>,
+    /// The bucket's public address answers this status to everything.
+    pub public_status: Option<u16>,
+    /// The public address answers this status to a HEAD only.
+    pub public_head_status: Option<u16>,
+    /// The public address reports this length for every object.
+    pub public_length: Option<usize>,
+    /// R2 answers a PUT with this ETag instead of the body's MD5.
+    pub put_etag: Option<String>,
+    /// R2 answers a lifecycle read with this status instead of the rule in
+    /// `r2/lifecycle.xml`: 404 for a bucket with none, 403 for a token that
+    /// may not read it.
+    pub lifecycle_status: Option<u16>,
+}
+
+/// An object in the stand-in's R2 bucket.
+#[derive(Clone, Debug)]
+pub struct Object {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    /// `Last-Modified`, as an HTTP date.
+    pub modified: String,
+    /// The ETag a HEAD reports in place of the MD5; empty for none.
+    pub etag_as: Option<String>,
+}
+
+impl Object {
+    /// An object of these bytes, uploaded `age_secs` ago.
+    pub fn aged(bytes: Vec<u8>, age_secs: i64) -> Object {
+        let at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(age_secs);
+        Object {
+            bytes,
+            content_type: "video/mp4".into(),
+            modified: http_date(at),
+            etag_as: None,
+        }
+    }
+
+    /// The same object, its HEAD reporting `etag` ("" for no ETag).
+    pub fn etag_as(self, etag: &str) -> Object {
+        Object {
+            etag_as: Some(etag.into()),
+            ..self
+        }
+    }
+
+    /// A single-part upload's ETag: the MD5 of the bytes.
+    pub fn etag(&self) -> String {
+        use md5::Digest;
+        meta::sigv4::hex(&md5::Md5::digest(&self.bytes))
+    }
 }
 
 pub struct Server {
@@ -198,11 +262,13 @@ fn read_req(stream: &mut TcpStream) -> Option<Req> {
         .collect();
     Some(Req {
         method,
+        target: target.clone(),
         path: decode(path),
         query,
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
         body_len: len,
+        bytes: body,
     })
 }
 
@@ -210,6 +276,25 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>) {
     let Some(req) = read_req(&mut stream) else {
         return;
     };
+    if req.path.starts_with("/r2/") || req.path.starts_with("/public/") {
+        let raw = {
+            let mut st = state.lock().unwrap();
+            st.requests.push(req.clone());
+            storage(&req, &mut st)
+        };
+        let mut out = format!("HTTP/1.1 {} X\r\n", raw.status);
+        for (n, v) in &raw.headers {
+            out.push_str(&format!("{n}: {v}\r\n"));
+        }
+        let len = raw.content_length.unwrap_or(raw.body.len());
+        out.push_str(&format!("Content-Length: {len}\r\nConnection: close\r\n\r\n"));
+        let mut bytes = out.into_bytes();
+        if req.method != "HEAD" {
+            bytes.extend_from_slice(&raw.body);
+        }
+        let _ = stream.write_all(&bytes);
+        return;
+    }
     let (status, body) = {
         let mut st = state.lock().unwrap();
         st.requests.push(req.clone());
@@ -508,6 +593,196 @@ fn threads(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
     }
 }
 
+/// An answer of R2's: XML or bytes, with headers, and for a HEAD the length
+/// it reports with no body.
+struct Raw {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    content_length: Option<usize>,
+}
+
+impl Raw {
+    fn new(status: u16) -> Raw {
+        Raw {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+            content_length: None,
+        }
+    }
+
+    fn xml(status: u16, fixture: &str) -> Raw {
+        let mut r = Raw::new(status);
+        r.headers.push(("Content-Type".into(), "application/xml".into()));
+        r.body = fixture_text(fixture).into_bytes();
+        r
+    }
+
+    /// An object's headers; its bytes too unless `head`.
+    fn object(o: &Object, status: u16) -> Raw {
+        let mut r = Raw::new(status);
+        r.headers = vec![
+            ("Content-Type".into(), o.content_type.clone()),
+            ("Last-Modified".into(), o.modified.clone()),
+        ];
+        let etag = o.etag_as.clone().unwrap_or_else(|| o.etag());
+        if !etag.is_empty() {
+            r.headers.push(("ETag".into(), format!("\"{etag}\"")));
+        }
+        r.content_length = Some(o.bytes.len());
+        r
+    }
+}
+
+/// R2's S3 endpoint (`/r2/<account>/<bucket>[/<key>]`), which checks each
+/// request's SigV4 signature against the test token, and the bucket's
+/// public address (`/public/<host>/<key>`), which takes no credential.
+fn storage(req: &Req, st: &mut State) -> Raw {
+    if let Some(rest) = req.path.strip_prefix("/public/") {
+        let (host, key) = rest.split_once('/').unwrap_or((rest, ""));
+        if let Some(code) = st.public_status {
+            return Raw::new(code);
+        }
+        if let (Some(code), "HEAD") = (st.public_head_status, req.method.as_str()) {
+            return Raw::new(code);
+        }
+        let ours = Some(host) == R2_PUBLIC.strip_prefix("https://");
+        let length = st.public_length;
+        let sized = |mut r: Raw| {
+            if let (Some(n), Some(_)) = (length, r.content_length) {
+                r.content_length = Some(n);
+            }
+            r
+        };
+        return match (ours, st.objects.get(key), req.method.as_str()) {
+            (true, Some(o), "HEAD") => sized(Raw::object(o, 200)),
+            (true, Some(o), "GET") if req.header("Range") == Some("bytes=0-0") => {
+                let mut r = Raw::object(o, 206);
+                r.headers
+                    .push(("Content-Range".into(), format!("bytes 0-0/{}", o.bytes.len())));
+                r.content_length = None;
+                r.body = o.bytes[..1].to_vec();
+                r
+            }
+            _ => Raw::new(404),
+        };
+    }
+    if let Err(why) = check_signature(req) {
+        let mut r = Raw::xml(403, "r2/error-signature.xml");
+        r.headers.push(("X-Test-Why".into(), why));
+        return r;
+    }
+    let rest = req.path.strip_prefix("/r2/").unwrap_or("");
+    let mut parts = rest.splitn(3, '/');
+    let (account, bucket, key) = (
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+    );
+    if account != R2_ACCOUNT || bucket != R2_BUCKET {
+        return Raw::xml(404, "r2/error-no-such-bucket.xml");
+    }
+    match (req.method.as_str(), key) {
+        ("GET", "") if req.q("lifecycle").is_some() => match st.lifecycle_status {
+            Some(404) => Raw::xml(404, "r2/error-no-lifecycle.xml"),
+            Some(code) => Raw::xml(code, "r2/error-access-denied.xml"),
+            None => Raw::xml(200, "r2/lifecycle.xml"),
+        },
+        ("GET", "") if req.q("list-type") == Some("2") => {
+            let prefix = req.q("prefix").unwrap_or("");
+            match st.objects.iter().find(|(k, _)| k.starts_with(prefix)) {
+                Some((k, o)) => {
+                    let mut r = Raw::xml(200, "r2/list-objects.xml");
+                    let xml = String::from_utf8(r.body)
+                        .unwrap()
+                        .replace("threads/0000000000000001.mp4", k)
+                        .replace("<Size>1</Size>", &format!("<Size>{}</Size>", o.bytes.len()));
+                    r.body = xml.into_bytes();
+                    r
+                }
+                None => Raw::xml(200, "r2/list-objects-empty.xml"),
+            }
+        }
+        ("HEAD", k) if !k.is_empty() => match st.objects.get(k) {
+            Some(o) => Raw::object(o, 200),
+            None => Raw::new(404),
+        },
+        ("PUT", k) if !k.is_empty() => {
+            let hash = meta::sigv4::sha256_hex(&req.bytes);
+            if req.header("x-amz-content-sha256") != Some(hash.as_str()) {
+                return Raw::xml(400, "r2/error-content-sha256.xml");
+            }
+            let o = Object {
+                bytes: req.bytes.clone(),
+                content_type: req.header("Content-Type").unwrap_or("").to_string(),
+                modified: http_date(jiff::Timestamp::now()),
+                etag_as: None,
+            };
+            let etag = st.put_etag.clone().unwrap_or_else(|| o.etag());
+            let mut r = Raw::new(200);
+            r.headers.push(("ETag".into(), format!("\"{etag}\"")));
+            st.objects.insert(k.to_string(), o);
+            r
+        }
+        _ => Raw::xml(400, "r2/error-no-such-bucket.xml"),
+    }
+}
+
+/// A time as an HTTP date (`Last-Modified`).
+fn http_date(t: jiff::Timestamp) -> String {
+    jiff::fmt::rfc2822::DateTimePrinter::new()
+        .timestamp_to_rfc9110_string(&t)
+        .unwrap()
+}
+
+/// The request's `Authorization` has SigV4's shape for the test token and
+/// R2's scope, and its signature is the one the test secret gives over the
+/// request as it arrived: its method, path, query and signed headers.
+fn check_signature(req: &Req) -> Result<(), String> {
+    use meta::sigv4;
+    let auth = req.header("Authorization").ok_or("no Authorization")?;
+    let rest = auth
+        .strip_prefix("AWS4-HMAC-SHA256 Credential=")
+        .ok_or("not AWS4-HMAC-SHA256")?;
+    let (credential, rest) = rest.split_once(",SignedHeaders=").ok_or("no SignedHeaders")?;
+    let (signed, signature) = rest.split_once(",Signature=").ok_or("no Signature")?;
+    let amz_date = req.header("x-amz-date").ok_or("no x-amz-date")?;
+    let day = amz_date.get(..8).ok_or("a short x-amz-date")?;
+    if credential != format!("{R2_KEY_ID}/{day}/auto/s3/aws4_request") {
+        return Err(format!("credential {credential}"));
+    }
+    let names: Vec<&str> = signed.split(';').collect();
+    for needed in ["host", "x-amz-content-sha256", "x-amz-date"] {
+        if !names.contains(&needed) {
+            return Err(format!("{needed} is not signed"));
+        }
+    }
+    if signature.len() != 64
+        || !signature
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("the signature is not 64 hex digits".into());
+    }
+    let headers: Vec<(String, String)> = names
+        .iter()
+        .map(|n| (n.to_string(), req.header(n).unwrap_or("").to_string()))
+        .collect();
+    let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
+    let payload = req.header("x-amz-content-sha256").unwrap_or("");
+    let (canonical, _) = sigv4::canonical_request(&req.method, path, query, &headers, payload);
+    let scope = sigv4::Scope {
+        region: "auto",
+        service: "s3",
+    };
+    let sts = sigv4::string_to_sign(amz_date, &sigv4::credential_scope(day, scope), &canonical);
+    if sigv4::signature(R2_SECRET, day, scope, &sts) != signature {
+        return Err("SignatureDoesNotMatch".into());
+    }
+    Ok(())
+}
+
 static N: AtomicUsize = AtomicUsize::new(0);
 
 /// One test's world: its own config directory and vault, and its own
@@ -567,6 +842,35 @@ impl Env {
             .assert()
             .success();
         self
+    }
+
+    /// R2 hosting set as the owner would: the bucket, and the token's secret
+    /// on standard input.
+    pub fn with_hosting(self) -> Env {
+        self.cmd()
+            .args([
+                "hosting",
+                "set-r2",
+                "--account-id",
+                R2_ACCOUNT,
+                "--bucket",
+                R2_BUCKET,
+                "--public-url",
+                R2_PUBLIC,
+                "--access-key-id",
+                R2_KEY_ID,
+                "--stdin",
+            ])
+            .write_stdin(format!("{R2_SECRET}\n"))
+            .assert()
+            .success();
+        self
+    }
+
+    /// The vault key's file: removing it makes any read of the vault fail,
+    /// as a Keychain read would without its item.
+    pub fn vault_key_dir(&self) -> PathBuf {
+        self.dir.join("config").join("meta").join("test-keys")
     }
 
     /// Run `auth login --no-browser` and play the browser: each sign-in

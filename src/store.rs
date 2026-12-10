@@ -11,6 +11,8 @@
 //! - [`FACEBOOK`]: the Facebook Login sign-in ([`FacebookSession`]): the
 //!   long-lived user token, the Page's token and the linked Instagram account.
 //! - [`THREADS`]: the Threads sign-in ([`ThreadsSession`]).
+//! - [`R2`]: the Cloudflare R2 API token meta puts Threads videos in the
+//!   bucket with ([`R2Credentials`], `hosting set-r2 --stdin`).
 //!
 //! A run with nothing stored reads no keychain item at all.
 //!
@@ -39,6 +41,7 @@ pub const APP_SECRET: &str = "app-secret";
 pub const THREADS_APP_SECRET: &str = "threads-app-secret";
 pub const FACEBOOK: &str = "facebook-session";
 pub const THREADS: &str = "threads-session";
+pub const R2: &str = "r2-credentials";
 
 /// The Facebook Login sign-in: one item, so a rebuilt binary asks once.
 #[derive(Clone, Serialize, Deserialize)]
@@ -98,6 +101,24 @@ impl std::fmt::Debug for ThreadsSession {
         f.debug_struct("ThreadsSession")
             .field("user_id", &self.user_id)
             .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An R2 API token as S3 credentials: one item, so the key id and the secret
+/// are stored and removed together.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct R2Credentials {
+    /// The token's Access Key ID.
+    pub access_key_id: String,
+    /// Its Secret Access Key, which Cloudflare shows once.
+    pub secret_access_key: String,
+}
+
+impl std::fmt::Debug for R2Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2Credentials")
+            .field("access_key_id", &self.access_key_id)
             .finish_non_exhaustive()
     }
 }
@@ -174,6 +195,28 @@ impl Store {
         self.put_session(THREADS, s)
     }
 
+    /// The R2 API token, `None` when there is none. One that does not read
+    /// is an error naming the command that replaces it.
+    pub fn r2(&self) -> Result<Option<R2Credentials>, CliError> {
+        let set_again = || format!("`{BIN} hosting set-r2 --access-key-id <ID> --stdin` stores it again");
+        let read = self.vault.get(R2).map_err(|e| match e.remedy() {
+            Some(vault::REMEDY_DELETE_ENTRY) => e.with_remedy(set_again()).because(Reason::CredentialUnreadable),
+            _ => remedied(e),
+        });
+        let Some(text) = read? else {
+            return Ok(None);
+        };
+        serde_json::from_str(text.expose()).map(Some).map_err(|_| {
+            CliError::Auth("the stored R2 API token does not read".into())
+                .because(Reason::CredentialUnreadable)
+                .with_remedy(set_again())
+        })
+    }
+
+    pub fn set_r2(&self, c: &R2Credentials) -> Result<(), CliError> {
+        self.put_session(R2, c)
+    }
+
     /// A stored sign-in, `None` when there is none. A present entry that
     /// does not read is an error, never `None`: treating it as absent would
     /// read as an unexplained logout.
@@ -201,7 +244,7 @@ fn remedied(e: CliError) -> CliError {
             .with_remedy(format!("`{BIN} auth logout`, then sign in again"))
             .because(Reason::CredentialUnreadable),
         Some(vault::REMEDY_CLEAR) => e.with_remedy(format!(
-            "`{BIN} auth logout --forget` removes the sign-ins, the app secrets and the key; \
+            "`{BIN} auth logout --forget` removes the sign-ins, the app secrets, the R2 token and the key; \
              then set the app and sign in again"
         )),
         _ => e,
@@ -318,5 +361,28 @@ mod tests {
     fn debug_shows_no_token() {
         let s = format!("{:?}", facebook());
         assert!(!s.contains("synthetic"), "{s}");
+        let r2 = R2Credentials {
+            access_key_id: "0123456789abcdef0123456789abcdef".into(),
+            secret_access_key: "synthetic-r2-secret".into(),
+        };
+        assert!(!format!("{r2:?}").contains("synthetic"));
+    }
+
+    #[test]
+    fn the_r2_token_round_trips() {
+        let dir = tmp("r2");
+        let store = Store::with_vault(Vault::new(MemoryKeys::new(), &dir));
+        assert!(store.r2().unwrap().is_none());
+        store
+            .set_r2(&R2Credentials {
+                access_key_id: "0123456789abcdef0123456789abcdef".into(),
+                secret_access_key: "synthetic-r2-secret".into(),
+            })
+            .unwrap();
+        assert!(store.has(R2).unwrap());
+        assert_eq!(store.r2().unwrap().unwrap().secret_access_key, "synthetic-r2-secret");
+        store.vault().put(R2, &Secret::new("{nope")).unwrap();
+        assert_eq!(store.r2().unwrap_err().exit_code(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -78,10 +78,24 @@ whether the reply showed in the thread when read back. `--like` is refused
 
 `post-create/v1` is `{schema, platform, status, dry_run, id, url,
 scheduled_at, caption, video}` with the extras `kind`, `container_id`,
-`published_at`, `video_url`, `topic_tag`, `verified` and `warning`, fields
-without a value left out. `dry_run` is `true` exactly when `status` is
-`dry_run`. `verified` is whether the post was read back after publishing;
-`warning` says why not. `status` is one of:
+`published_at`, `video_url`, `hosted`, `topic_tag`, `verified` and
+`warning`, fields without a value left out. `dry_run` is `true` exactly
+when `status` is `dry_run`. `verified` is whether the post was read back
+after publishing; `warning` says why not. `video_url` is the address the
+platform fetched the video from: `--video-url`, or for a Threads post
+through R2 the object's public address.
+
+`hosted` is present on a Threads post without `--video-url`, which goes
+through the R2 bucket (`hosting set-r2`):
+
+| Field | |
+|---|---|
+| `provider` | `r2` |
+| `key` | the object's key, `threads/<16 hex digits of the file's SHA-256>.mp4` (`.mov` for a QuickTime file) |
+| `url` | its public address, the one Threads was given |
+| `uploaded` | `true` when this run sent the file, `false` when the bucket held it already; absent on a dry run, which sends nothing |
+
+`status` is one of:
 
 | Status | |
 |---|---|
@@ -107,8 +121,25 @@ piekstra-cli/1. `auth-status/v1` adds `platforms: [{platform, signed_in, id,
 account, valid?, expires_at?, error?}]`; `--check` reads each account once
 to fill `valid`.
 
+## Video hosting documents
+
+`hosting-status/v1` is `{schema, configured, provider, account_id, bucket,
+public_url, endpoint, key_prefix, credentials_stored}`, the bucket's fields
+present only when one is set. `configured` is whether the bucket is set and
+its token stored; neither reads the Keychain. `--check` adds `valid` and,
+when it fails, `error`; `lifecycle` (`expires`, `none` or `unreadable`) and,
+when `expires`, `lifecycle_days`, the fewest days after which an enabled rule
+that covers every object under `threads/` deletes them; `warnings: [{code, message}]` with
+`no-lifecycle-rule` or `lifecycle-unreadable`, which leave `valid` true and
+the exit 0; and when the bucket holds a video, `public_checked` (that
+video's public address) and `public_ok`. `hosting-set-r2/v1` is the same
+fields with `token_stored`, whether this run stored a token.
+`hosting-unset/v1` is `{schema, settings_removed, token_deleted}`.
+
 ## Exit codes
 
-0 done; 2 bad input; 3 sign-in missing, expired or short of a permission;
-4 no such post or comment; 5 Meta refused or failed; 6 a write needs
-`--force`. An error is `{"error": {"code", "message", "remedy"?}}`.
+0 done; 2 bad input; 3 sign-in missing, expired or short of a permission,
+or the R2 token missing or refused; 4 no such post or comment; 5 Meta or R2
+refused or failed (reason `not_public`: the bucket's public address does not
+serve the video); 6 a write needs `--force`. An error is `{"error": {"code",
+"message", "reason"?, "remedy"?}}`.

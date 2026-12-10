@@ -3,6 +3,8 @@
 `meta` posts videos to an Instagram professional account (Reels), a Facebook
 Page (Reels and Page videos) and Threads, lists the posts with their counts,
 and reads and answers the comments on them, through Meta's official APIs.
+A Threads video goes through the owner's public Cloudflare R2 bucket, since
+Threads takes only an address it fetches.
 Rust, on cli-common (`pk-cli-*`), pinned to a tag. Conforms to
 piekstra-cli/1 and emits the `social/v1` profile's DTOs (docs/contract.md).
 
@@ -17,9 +19,12 @@ piekstra-cli/1 and emits the `social/v1` profile's DTOs (docs/contract.md).
 | `src/commands/posts.rs` | `posts list\|get\|create\|publish`: the plan and its checks, each platform's publishing flow, the read-back |
 | `src/commands/comments.rs` | `comments list\|unanswered\|reply`: threads, the answered rule, the reply and its read-back |
 | `src/commands/setup.rs` | `registration`, `accounts list`, `info` |
+| `src/commands/hosting.rs` | `hosting set-r2\|status\|unset`: the R2 bucket in the config, its token in the vault |
 | `src/commands/api.rs` | `api`: one request on the versioned root, never another host |
 | `src/graph.rs` | `Api`: the Graph and Threads APIs' shared shape, paging, retries, errors to exit codes |
 | `src/upload.rs` | Byte uploads to rupload and the Graph upload session |
+| `src/r2.rs` | A Threads video into the R2 bucket: its content-named key, HEAD before PUT, the public address's check |
+| `src/sigv4.rs` | AWS Signature Version 4 for R2's S3 API, tested against AWS's published examples |
 | `src/instagram.rs`, `src/facebook.rs`, `src/threads.rs` | Each platform's fields and its answers as `Post` and `Comment` |
 | `src/mp4.rs` | The video's size, length and moov position, read from its boxes |
 | `src/dto.rs` | social/v1's types and answered rule from `pk-cli-social`, and meta's hidden-comment rule over it |
@@ -51,9 +56,12 @@ piekstra-cli/1 and emits the `social/v1` profile's DTOs (docs/contract.md).
 `$XDG_CONFIG_HOME/meta/vault` with its key in a file; `META_TEST_ROOT`
 (honored only with it) points every host at the stand-in in
 `tests/support`, which serves Facebook Login, the Graph API, the upload host
-and the Threads API from invented fixtures. `META_TEST_POLL_MS` (also
-hermetic-only) shortens the processing polls. `tests/e2e.rs` signs in through
-the real loopback listener by answering the redirect itself. Each test gets
+and the Threads API from invented fixtures, and R2's S3 endpoint
+(`/r2/<account>/…`, checking each SigV4 signature against the test token)
+and the bucket's public address (`/public/<host>/…`). `META_TEST_POLL_MS` (also
+hermetic-only) shortens the processing polls and R2's retries.
+`tests/e2e.rs` signs in through the real loopback listener by answering the
+redirect itself; `tests/hosting.rs` posts Threads videos through R2. Each test gets
 its own config directory, named with an atomic counter. Fixtures are
 invented (`tests/fixtures/README.md`); `tests/no_personal_data.rs` enforces
 it.
@@ -65,7 +73,12 @@ error can arrive inside HTTP 200; the token endpoints answer three different
 error shapes; Threads takes no `localhost` redirect, so both sign-ins come
 back through `docs/callback.html`; Instagram's upload goes to our own
 rupload address, never the `uri` Meta answers; Threads counts its 500
-characters in UTF-8 bytes; Instagram and Threads have no scheduling.
+characters in UTF-8 bytes; Instagram and Threads have no scheduling. For R2:
+r2.dev is rate-limited; a bucket outside the default jurisdiction has
+another endpoint; meta never deletes an object, the bucket's lifecycle rule
+does, so an object over 12 hours old is sent again rather than reused, as
+is one whose ETag is not the file's MD5. `hosting status --check` reads the
+lifecycle rules and warns when none covers `threads/`.
 
 ## Shipping
 

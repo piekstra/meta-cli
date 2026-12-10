@@ -32,6 +32,12 @@ pk-cli-social = { git = "https://github.com/piekstra/cli-common", tag = "v0.46.0
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 jiff = "0.2"
+# S3 request signing (SigV4) and the object's checksums, for the Threads
+# videos meta puts on Cloudflare R2: the RustCrypto majors pk-cli-auth's
+# sha2 and pk-cli-drive's md-5 already use.
+hmac = "0.13"
+md-5 = "0.11"
+sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 

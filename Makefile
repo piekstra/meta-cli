@@ -59,12 +59,13 @@ smoke: build
 	@rm -rf target/smoke-config
 	@$(HERMETIC) ./target/debug/$(BIN) auth status --json >/dev/null
 	@$(HERMETIC) ./target/debug/$(BIN) registration --json >/dev/null
+	@$(HERMETIC) ./target/debug/$(BIN) hosting status --json >/dev/null
 	@$(HERMETIC) ./target/debug/$(BIN) posts list --json >/dev/null 2>&1; \
 		test $$? -eq 3 || { echo "smoke: a read without a sign-in did not exit 3"; exit 1; }
 	@for c in "auth login" "auth status" "auth logout" "auth set-app" "auth key" registration \
 		"accounts list" "posts list" "posts get" "posts create" "posts publish" \
 		"comments list" "comments unanswered" "comments reply" api \
-		"config show" "config set"; do \
+		"config show" "config set" "hosting set-r2" "hosting status" "hosting unset"; do \
 		./target/debug/$(BIN) $$c --help >/dev/null || exit 1; done
 	@echo "smoke ok"
 

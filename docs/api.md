@@ -12,6 +12,8 @@ correct this file and the fixtures with what Meta actually answers.
 | Graph video host | `graph-video.facebook.com` | the Page's token | Page videos (`/{page}/videos`) |
 | Upload host | `rupload.facebook.com` | `Authorization: OAuth <token>` | Instagram and Facebook Reel video bytes |
 | Threads API v1.0 | `graph.threads.com` | Threads' own OAuth, its own app id and secret | Threads posts, replies and counts |
+| R2's S3 API | `<account_id>.r2.cloudflarestorage.com` | SigV4 with the bucket's R2 API token | putting each Threads video in the owner's bucket |
+| The bucket's public address | `pub-<hash>.r2.dev` or a custom domain | none | the address Threads fetches the video from |
 
 The Graph API version is `v27.0` (`meta config set graph_version` changes
 it); Meta supports a version for about two years.
@@ -200,6 +202,76 @@ otherwise; `--facebook-as` overrides.
   tree flat, each with `replied_to` and `is_reply_owned_by_me`; meta
   rebuilds the threads from `replied_to`.
 - A reply: a `TEXT` container with `reply_to_id`, then `threads_publish`.
+
+## Cloudflare R2, for Threads videos
+
+Read December 2026 from Cloudflare's R2 documentation; no bucket existed
+yet. The points marked **unverified** are to check on the first real post.
+
+- Endpoint: `https://<account_id>.r2.cloudflarestorage.com`, path-style
+  (`/<bucket>/<key>`). A bucket in the EU or FedRAMP jurisdiction has its
+  own endpoint (`<account_id>.eu.…`, `<account_id>.fedramp.…`), which meta
+  does not use; such a bucket answers 404 `NoSuchBucket`.
+- Signing: AWS Signature Version 4, region `auto` (R2 also takes
+  `us-east-1` and an empty region as aliases of it), service `s3`,
+  `x-amz-content-sha256` the payload's SHA-256 (`e3b0…b855` for an empty
+  one), `x-amz-date` in `YYYYMMDDTHHMMSSZ`. meta signs `host`, the
+  `x-amz-*` headers and `Content-Type`, not `User-Agent`. `src/sigv4.rs` is
+  tested against the four examples in AWS's S3 API Reference, "Signature
+  Calculations for the Authorization Header: Transferring Payload in a
+  Single Chunk", signature for signature. That page now redirects to the
+  reference's welcome page; the Wayback Machine holds it.
+- `HEAD /<bucket>/<key>`: 200 with `Content-Length`, `ETag` and
+  `Last-Modified`, or 404. A HEAD answer has no body, so a 403 there says
+  nothing more than 403.
+- `PUT /<bucket>/<key>` with the file as the body and `Content-Type`
+  (`video/mp4`): 200 with `ETag`. For a single-part upload the ETag is the
+  body's MD5 in quotes, as on S3 (**unverified** on R2); meta compares it
+  with the file's, and reuses an object only when its ETag is that MD5. A
+  multipart upload's ETag (`<hex>-<parts>`) says nothing of the content, so
+  such an object is sent again. R2 takes a single PUT of up to 5 GB; meta sends at most
+  300 MB.
+- `GET /<bucket>?list-type=2&max-keys=1&prefix=threads%2F`
+  (ListObjectsV2): `hosting status --check` lists one key to prove the token
+  reads the bucket. An Object Read & Write token may list, read and write
+  objects in the buckets it names, and nothing else. A `Key` without a
+  `Size` is exit 5.
+- `GET /<bucket>?lifecycle=` (GetBucketLifecycleConfiguration):
+  `hosting status --check` reads the rules and reports the fewest
+  `Expiration` `Days` of an enabled rule that covers every key under
+  `threads/`: its prefix is empty or a leading part of `threads/`, and it
+  filters on no tag or object size. A rule on a longer prefix
+  (`threads/2027/`) or with such a filter may leave a video, so it does not
+  count. 404 `NoSuchLifecycleConfiguration` means none. R2 gives a new
+  bucket a rule that only aborts unfinished multipart uploads, which deletes
+  nothing. **Unverified**: whether an Object Read & Write token may read the
+  rules (they are bucket settings); meta takes any refusal as "could not
+  read" and warns, so `--check` still passes.
+- Errors are XML, `<Error><Code>…</Code><Message>…</Message></Error>`:
+  `SignatureDoesNotMatch`, `InvalidAccessKeyId` and `AccessDenied` with 403
+  (exit 3, `hosting set-r2` again); `RequestTimeTooSkewed` with 403 when the
+  clock is more than 15 minutes off (exit 5); `NoSuchBucket` with 404
+  (exit 5). meta retries a 429, 500, 502, 503 or 504 up to three tries in
+  all.
+- The public address: the bucket's Public Development URL
+  (`https://pub-<hash>.r2.dev`, Settings > Public Development URL) or a
+  custom domain (Settings > Custom Domains). An object `k` is at
+  `<address>/k`. **r2.dev is rate-limited** and Cloudflare calls it a
+  development address; Cloudflare's cache works on a custom domain only.
+  With public access off, the address no longer serves the bucket
+  (**unverified**: the status; meta treats 401 and 403 as off). meta reads
+  the object's address with a HEAD (a one-byte ranged GET if the host
+  refuses HEAD with 405 or 501) and wants 200 or 206 with the file's size,
+  trying a 404, 429 or 5xx three times in all. Anything else is exit 5,
+  reason `not_public`, before Threads is asked.
+- Lifecycle: a rule (Settings > Object Lifecycle Rules) deletes objects
+  some days after upload; Cloudflare removes an expired object "typically
+  within 24 hours" of its expiry. **Unverified**: that a PUT over an
+  object starts its age again. meta reuses an object only when it is under
+  12 hours old by its `Last-Modified`, and sends the file again otherwise.
+- Threads fetches the video only while its container is processing, so the
+  object needs to live only until `posts create` returns. meta never
+  deletes it.
 
 ## The sign-in redirect page
 

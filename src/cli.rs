@@ -61,6 +61,11 @@ pub enum Command {
     /// Non-secret settings: the app ids, the Page, the Graph API version.
     #[command(subcommand)]
     Config(ConfigCmd),
+    /// Where meta puts the videos Threads fetches: a public Cloudflare R2
+    /// bucket. With it set, `posts create --platform threads` needs no
+    /// --video-url.
+    #[command(subcommand)]
+    Hosting(HostingCmd),
     /// Update to the latest release from GitHub.
     SelfUpdate(SelfUpdateArgs),
     /// Print a shell completion script.
@@ -86,8 +91,8 @@ pub enum AuthCmd {
     /// The sign-ins and whether they still work (auth-status/v1). Reads the
     /// Keychain only with --check.
     Status(StatusArgs),
-    /// Remove the stored sign-ins; --forget also removes the app secrets and
-    /// the vault's key.
+    /// Remove the stored sign-ins; --forget also removes the app secrets, the
+    /// R2 token and the vault's key.
     Logout(LogoutArgs),
     /// Store the app: its id in the config, and its secret, read from
     /// standard input, in the Keychain vault. --threads for the Threads app
@@ -128,7 +133,7 @@ pub struct LogoutArgs {
     /// Remove this one only (default both).
     #[arg(long, value_enum, value_name = "SERVICE")]
     pub only: Option<Service>,
-    /// Also remove the app secrets and the vault's key.
+    /// Also remove the app secrets, the R2 token and the vault's key.
     #[arg(long, conflicts_with = "only")]
     pub forget: bool,
 }
@@ -203,9 +208,10 @@ pub enum FacebookKind {
 
 #[derive(Args, Debug)]
 pub struct CreateArgs {
-    /// The video file (MP4). Instagram and Facebook take it from here;
-    /// Threads takes only an address (--video-url), so it is read there only
-    /// to check it.
+    /// The video file (MP4). Instagram and Facebook take it from here.
+    /// Threads takes only an address: --video-url, or with R2 hosting set
+    /// (`meta hosting set-r2`) meta puts the file in the bucket and gives
+    /// Threads its public address.
     #[arg(value_name = "VIDEO")]
     pub video: PathBuf,
     /// The caption.
@@ -215,8 +221,9 @@ pub struct CreateArgs {
     #[arg(long, value_name = "PATH")]
     pub caption_file: Option<PathBuf>,
     /// A public https address serving the same video. Threads needs one
-    /// (its API fetches the video itself); Instagram and Facebook use it
-    /// instead of uploading the file when given.
+    /// (its API fetches the video itself) unless R2 hosting is set;
+    /// Instagram and Facebook use it instead of uploading the file when
+    /// given.
     #[arg(long, value_name = "URL")]
     pub video_url: Option<String>,
     /// Publish at this time (RFC 3339, e.g. 2027-01-05T18:00:00-05:00):
@@ -339,6 +346,52 @@ pub struct ApiCmd {
     /// Send a request other than GET without asking.
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HostingCmd {
+    /// Store the R2 bucket for Threads videos (hosting-set-r2/v1): the
+    /// account id, the bucket and its public address in the config, and its
+    /// API token's access key id and secret access key, read from standard
+    /// input, in the Keychain vault. Any part can be given again alone.
+    SetR2(SetR2Args),
+    /// Whether video hosting is set (hosting-status/v1). Reads no Keychain
+    /// item; --check does, and reads the bucket.
+    Status(HostingStatusArgs),
+    /// Remove the R2 settings and the API token (hosting-unset/v1). The
+    /// bucket and its objects are left as they are.
+    Unset,
+}
+
+#[derive(Args, Debug)]
+pub struct SetR2Args {
+    /// The Cloudflare account id (32 hex digits; R2's Overview shows it).
+    #[arg(long, value_name = "ID")]
+    pub account_id: Option<String>,
+    /// The bucket's name.
+    #[arg(long, value_name = "NAME")]
+    pub bucket: Option<String>,
+    /// The bucket's public address: its r2.dev address
+    /// (https://pub-<hash>.r2.dev) or a custom domain.
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<String>,
+    /// The R2 API token's Access Key ID; its Secret Access Key comes on
+    /// standard input (--stdin).
+    #[arg(long, value_name = "ID", requires = "stdin")]
+    pub access_key_id: Option<String>,
+    /// Read the Secret Access Key from standard input.
+    #[arg(long, requires = "access_key_id")]
+    pub stdin: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct HostingStatusArgs {
+    /// Also list the bucket with the stored token, read its lifecycle rules
+    /// (a warning when none deletes `threads/`), and read a video's public
+    /// address when the bucket holds one: requests to R2, which read the
+    /// Keychain.
+    #[arg(long)]
+    pub check: bool,
 }
 
 #[derive(Subcommand, Debug)]

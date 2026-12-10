@@ -76,10 +76,11 @@ fn is_dummy_number(n: &str) -> bool {
 
 const PUBLIC_EMAIL_DOMAINS: &[&str] = &["example.com"];
 
-/// Public numbers that are Meta's, not a person's: the bounds of the error
-/// codes Instagram's publishing answers with (docs/api.md), and a long-lived
-/// token's lifetime, 60 days in seconds.
-const PUBLIC_IDS: &[&str] = &["2207001", "2207999", "5184000"];
+/// Public numbers that are Meta's or AWS's, not a person's: the bounds of the
+/// error codes Instagram's publishing answers with (docs/api.md), a
+/// long-lived token's lifetime, 60 days in seconds, and the day of AWS's
+/// published SigV4 examples, which `src/sigv4.rs` is tested against.
+const PUBLIC_IDS: &[&str] = &["2207001", "2207999", "5184000", "20130524"];
 
 /// `line` with each hex digest or constant (a run of 32 or more hex digits
 /// of one case holding a letter, such as a pinned SHA-256 or RFC 5054's
@@ -241,7 +242,7 @@ fn no_tracked_file_is_a_raw_capture_or_a_report() {
 #[test]
 fn fixtures_are_invented() {
     let mut checked = 0;
-    for sub in ["graph", "threads"] {
+    for sub in ["graph", "threads", "r2"] {
         let dir = format!("{}/tests/fixtures/{sub}", root());
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
@@ -283,7 +284,7 @@ fn fixtures_are_invented() {
             checked += 1;
         }
     }
-    assert!(checked >= 12, "the fixtures went missing");
+    assert!(checked >= 17, "the fixtures went missing");
     assert!(std::path::Path::new(&format!("{}/tests/fixtures/README.md", root())).exists());
 }
 

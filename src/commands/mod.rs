@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod comments;
 pub mod config;
+pub mod hosting;
 pub mod posts;
 pub mod setup;
 pub mod sources;
@@ -24,7 +25,8 @@ use crate::store::{self, Store};
 use crate::{BIN, REPO};
 
 /// Points every Meta host (Graph, Threads, the sign-in pages and the upload
-/// host) at one root, for the tests and the smoke run. Honored only with
+/// host) and R2's (its S3 endpoint and the bucket's public address) at one
+/// root, for the tests and the smoke run. Honored only with
 /// `META_KEYCHAIN_SERVICE` set, so it can never send the owner's real token
 /// elsewhere.
 pub const TEST_ROOT_ENV: &str = "META_TEST_ROOT";
@@ -39,6 +41,7 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Comments(cmd) => comments::run(&ctx, cmd),
         Command::Api(a) => api::run(&ctx, a),
         Command::Config(cmd) => config::run(&ctx, cmd),
+        Command::Hosting(cmd) => hosting::run(&ctx, cmd),
         Command::SelfUpdate(args) => Updater {
             repo: REPO.into(),
             binary: BIN.into(),
@@ -122,6 +125,7 @@ impl Ctx {
                     threads_root: format!("{r}/threads"),
                     threads: format!("{r}/threads/{THREADS_VERSION}"),
                     version: v.to_string(),
+                    test_root: Some(r.to_string()),
                 }
             }
             None => Hosts {
@@ -134,6 +138,7 @@ impl Ctx {
                 threads_root: "https://graph.threads.com".into(),
                 threads: format!("https://graph.threads.com/{THREADS_VERSION}"),
                 version: v.to_string(),
+                test_root: None,
             },
         }
     }
@@ -165,6 +170,28 @@ pub struct Hosts {
     pub threads_root: String,
     pub threads: String,
     pub version: String,
+    /// The test root every host is under, in a hermetic run.
+    pub test_root: Option<String>,
+}
+
+impl Hosts {
+    /// R2's S3 endpoint for an account (`https://<account>.r2.cloudflarestorage.com`),
+    /// or the test root's `/r2/<account>`.
+    pub fn r2_endpoint(&self, account_id: &str) -> String {
+        match &self.test_root {
+            Some(r) => format!("{r}/r2/{account_id}"),
+            None => format!("https://{account_id}.r2.cloudflarestorage.com"),
+        }
+    }
+
+    /// Where a public `https://` address is read from: itself, or the test
+    /// root's `/public/<host>/<path>`.
+    pub fn public(&self, url: &str) -> String {
+        match (&self.test_root, url.strip_prefix("https://")) {
+            (Some(r), Some(rest)) => format!("{r}/public/{rest}"),
+            _ => url.to_string(),
+        }
+    }
 }
 
 /// A DTO as JSON.

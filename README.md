@@ -73,9 +73,55 @@ address and permission list.
 12. **Sign in**: `meta auth login` opens Facebook's consent page, then
     Threads'. Choose the Page and the Instagram account when Facebook asks.
     `meta auth status --check` reads each account once to show it works.
-13. **Video hosting for Threads**: Threads fetches each video from a public
-    https address (`--video-url`); Instagram and Facebook take the local file.
-    Decide where the MP4s for Threads are served until each is published.
+
+### Video hosting for Threads
+
+Threads fetches each video from a public https address while the post is
+being published; Instagram and Facebook take the local file. meta puts each
+Threads video in a public Cloudflare R2 bucket and gives Threads its address.
+A lifecycle rule on the bucket deletes each video a day later. These steps
+are for Threads posts without `--video-url`; the other platforms need none
+of them.
+
+13. **Cloudflare R2**: create a Cloudflare account at
+    https://dash.cloudflare.com/sign-up. In the dashboard, go to Storage &
+    databases > R2 > Overview and complete the checkout that adds R2 to the
+    account. R2 is free within its monthly allowance.
+14. **A bucket**: R2 > Create bucket. Give it a name such as
+    `example-threads-videos` and leave the location at Automatic. meta uses
+    R2's default endpoint, which does not reach a bucket in the EU or FedRAMP
+    jurisdiction.
+15. **Public access**: the bucket > Settings > Public Development URL >
+    Enable, then type `allow`. Copy the address it shows,
+    `https://pub-<hash>.r2.dev`. Cloudflare rate-limits r2.dev and calls it
+    a development address. A custom domain (Settings > Custom Domains > Add)
+    avoids the limit; its address then takes the r2.dev one's place.
+16. **Delete after a day**: the bucket > Settings > Object Lifecycle Rules >
+    Add rule. Apply it to every object (or to the prefix `threads/`) and
+    delete objects 1 day after upload. meta never deletes an object; this
+    rule does.
+17. **An API token**: R2 > Overview > Account Details > API Tokens > Manage >
+    Create Account API token. Choose the permission Object Read & Write and
+    limit it to the bucket. Copy the Access Key ID and the Secret Access Key,
+    which Cloudflare shows once, and the Account ID from R2's Overview.
+18. **Give meta the bucket**: the secret goes on standard input, never as an
+    argument.
+
+    ```sh
+    op read op://Private/R2/secret-access-key | meta hosting set-r2 \
+      --account-id <ACCOUNT_ID> --bucket <BUCKET> \
+      --public-url https://pub-<hash>.r2.dev --access-key-id <ACCESS_KEY_ID> --stdin
+    meta hosting status --check    # lists the bucket and reads its lifecycle rule
+    ```
+
+    The account id, the bucket and its address go in the config; the
+    token's key id and secret go in the Keychain vault. `meta hosting status`
+    reads only the config. `--check` lists the bucket with the token, reads
+    its lifecycle rules and warns when none deletes the videos or the token
+    may not read them; then check step 16 in the dashboard.
+    `meta hosting set-r2` takes any part again alone,
+    such as a new `--public-url` or a new token. `meta hosting unset` removes
+    both.
 
 ### How the sign-in comes back
 
@@ -105,18 +151,35 @@ Another port needs your own copy of the page:
 ```sh
 meta posts create cabin.mp4 --platform instagram --caption "A winter cabin with its own tune"
 meta posts create cabin.mp4 --platform facebook --caption-file caption.txt --publish-at 2027-01-05T18:00:00-05:00
-meta posts create cabin.mp4 --platform threads --caption "…" --video-url https://videos.example.com/cabin.mp4 --topic-tag "Pixel Art"
+meta posts create cabin.mp4 --platform threads --caption "…" --topic-tag "Pixel Art"
+meta posts create cabin.mp4 --platform threads --caption "…" --video-url https://videos.example.com/cabin.mp4
 ```
 
 Each prints `post-create/v1`: the post's id and address, and `status`
 (`published`, `scheduled`, `processing`, `draft` or `dry_run`). `--dry-run`
 checks everything (the video, the caption, the time) and sends nothing.
 
+A Threads post without `--video-url` goes through the R2 bucket. meta names
+the object after the file's content, `threads/<16 hex digits of its
+SHA-256>.mp4`. It asks R2 for that object first and sends the file only when
+the bucket lacks it, holds one whose size or MD5 differs, or holds one more
+than 12 hours old, which the lifecycle rule may delete during the post. It
+sends only the file it checked: one changed since is exit 2. Then it reads the
+public address, and only when that serves the file does it ask Threads for
+the post. An address that does not serve it is exit 5 with
+`reason: not_public`, before anything reaches Threads; the bucket's public
+access is likely off. `hosted` in the output says which object Threads
+fetched and whether this run sent it. A dry run reads no Keychain item and
+sends nothing: it shows the key and address it would use. With
+`--video-url`, meta uses that address and leaves R2 alone. With neither
+`--video-url` nor R2 set, a Threads post is exit 2, naming `meta hosting
+set-r2`.
+
 What each platform offers, and what must be scheduled on our side:
 
 | | Instagram | Facebook Page | Threads |
 |---|---|---|---|
-| Video source | the local file (resumable upload) or `--video-url` | the local file or `--video-url` | `--video-url` only: Threads fetches it |
+| Video source | the local file (resumable upload) or `--video-url` | the local file or `--video-url` | an address Threads fetches: the local file put in the R2 bucket, or `--video-url` |
 | Shape | Reel, 3 s to 15 min, moov atom first | Reel when 9:16 and 3–90 s, else a Page video | up to 5 min |
 | Caption | 2,200 characters, 30 hashtags, 20 mentions | no practical limit | 500 bytes of UTF-8 |
 | Scheduling | **none in the API**: run `posts create` at the time | **native**: `--publish-at`, a Reel 10 min to 29 days ahead, a Page video up to 6 months | **none in the API**: run `posts create` at the time |
@@ -165,9 +228,9 @@ TikTok and YouTube CLIs: `post-list/v1`, `post/v1`, `post-create/v1`,
 |---|---|
 | 0 | done |
 | 2 | bad input: a flag, an id, a video or caption a platform would refuse |
-| 3 | sign-in missing, expired or lacking a permission |
+| 3 | sign-in missing, expired or lacking a permission; the R2 token missing or refused |
 | 4 | no such post or comment |
-| 5 | Meta refused or failed: a rate limit, a video it could not process |
+| 5 | Meta or R2 refused or failed: a rate limit, a video it could not process, a public address that does not serve the video |
 | 6 | a write needs `--force` (no terminal to ask on) |
 
 ## Other commands
@@ -176,15 +239,16 @@ TikTok and YouTube CLIs: `post-list/v1`, `post/v1`, `post-create/v1`,
 token (`--user-token` for the user's, `--threads` for the Threads API). The
 path is relative to the API's versioned root, so the token goes to Meta's host
 only. `meta config show|set|unset` holds the app ids, the Page, the Graph API
-version (`v27.0` by default) and the listener's port. `meta info` describes
+version (`v27.0` by default) and the listener's port. `meta hosting
+set-r2|status|unset` holds the R2 bucket for Threads videos. `meta info` describes
 the binary for tools that drive it.
 
 ## Development
 
 `make verify` runs formatting, clippy, the tests and a smoke run of the
 release binary; CI runs the same. The tests run the binary against a
-stand-in for Meta's hosts serving invented fixtures, with a vault of their
-own: no test reaches Meta or the Keychain. [AGENTS.md](AGENTS.md) has the
+stand-in for Meta's hosts and R2's serving invented fixtures, with a vault of
+their own: no test reaches Meta, Cloudflare or the Keychain. [AGENTS.md](AGENTS.md) has the
 working rules and [docs/api.md](docs/api.md) the endpoints, with the sources
 and the traps.
 
