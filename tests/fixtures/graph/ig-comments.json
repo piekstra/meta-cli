@@ -8,7 +8,7 @@
       "like_count": 2,
       "hidden": false,
       "from": {
-        "id": "17841400000000101",
+        "id": "17840000000000101",
         "username": "example_fan_one"
       },
       "replies": {
@@ -33,7 +33,7 @@
             "like_count": 0,
             "hidden": false,
             "from": {
-              "id": "17841400000000101",
+              "id": "17840000000000101",
               "username": "example_fan_one"
             }
           }
@@ -48,7 +48,7 @@
       "like_count": 0,
       "hidden": false,
       "from": {
-        "id": "17841400000000102",
+        "id": "17840000000000102",
         "username": "example_fan_two"
       }
     },
@@ -60,7 +60,7 @@
       "like_count": 0,
       "hidden": true,
       "from": {
-        "id": "17841400000000103",
+        "id": "17840000000000103",
         "username": "example_spam"
       }
     }

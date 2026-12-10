@@ -27,7 +27,7 @@ pub fn set_hidden(c: &mut Comment, hidden: bool) {
     if hidden {
         c.extra.insert("hidden".into(), Value::Bool(true));
     } else {
-        c.extra.remove("hidden");
+        c.extra.shift_remove("hidden");
     }
 }
 

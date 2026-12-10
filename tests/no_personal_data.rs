@@ -11,13 +11,26 @@ fn root() -> &'static str {
     env!("CARGO_MANIFEST_DIR")
 }
 
+/// The files a commit would carry: tracked ones, and new ones git does not
+/// ignore, so a file is scanned before its first commit, not after. Empty
+/// only outside a git checkout (a packaged crate); in one, a git that fails
+/// fails the test rather than leaving nothing to scan.
 fn tracked_files() -> Vec<String> {
+    if !std::path::Path::new(root()).join(".git").exists() {
+        return Vec::new();
+    }
     let out = Command::new("git")
-        .args(["ls-files"])
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
         .current_dir(root())
         .output()
-        .expect("git ls-files");
-    String::from_utf8_lossy(&out.stdout)
+        .expect("git runs in a git checkout");
+    assert!(
+        out.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("git lists paths as UTF-8")
         .lines()
         .map(str::to_string)
         .collect()
@@ -54,6 +67,8 @@ fn is_dummy_number(n: &str) -> bool {
         || head.chars().all(|c| c == '0')
         || nonzero <= 2
         || (n.len() >= 10 && nonzero <= 4)
+        // An invented Meta id: a real one never holds ten zeros in a row.
+        || (n.len() >= 15 && n.contains("0000000000"))
         || n.starts_with("555")
         || n.starts_with("1555")
         || fictional
@@ -61,9 +76,10 @@ fn is_dummy_number(n: &str) -> bool {
 
 const PUBLIC_EMAIL_DOMAINS: &[&str] = &["example.com"];
 
-/// Public identifiers of the site's own, which every visitor's browser is
-/// sent. Not a person's. None yet.
-const PUBLIC_IDS: &[&str] = &[];
+/// Public numbers that are Meta's, not a person's: the bounds of the error
+/// codes Instagram's publishing answers with (docs/api.md), and a long-lived
+/// token's lifetime, 60 days in seconds.
+const PUBLIC_IDS: &[&str] = &["2207001", "2207999", "5184000"];
 
 /// `line` with each hex digest or constant (a run of 32 or more hex digits
 /// of one case holding a letter, such as a pinned SHA-256 or RFC 5054's
@@ -283,6 +299,7 @@ fn the_scanner_flags_real_shapes_and_passes_dummies() {
         format!("claim {}", 7_342_918),
         format!("bad{} is not a digest", 1_234_567),
         format!("account {}", 1_000_000_000_000_000_000u64 + 123_456_789),
+        format!("media {}", 17_000_000_000_000_000u64 + 123_456_789_012),
     ] {
         assert!(!scan_line(&real).is_empty(), "missed: {real}");
     }
@@ -296,6 +313,8 @@ fn the_scanner_flags_real_shapes_and_passes_dummies() {
         "$16,000.00",
         "SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
         "message 3000000000000000001 at 1800000060000",
+        "container 17950000000000001, reply 18100000000000077",
+        "Instagram's codes 2207001 to 2207999",
     ] {
         assert!(
             scan_line(dummy).is_empty(),

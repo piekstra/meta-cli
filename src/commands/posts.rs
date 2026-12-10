@@ -661,12 +661,14 @@ fn base(plan: &Plan, status: &str, dry_run: bool) -> Map<String, Value> {
 
 /// The document as social/v1's `PostCreate`, so `dry_run` follows from the
 /// status; what meta adds (`kind`, `container_id`, `verified`, …) rides in
-/// its extras.
-fn emit_created(ctx: &Ctx, v: Value) -> Result<(), CliError> {
+/// its extras, in the order meta wrote them.
+fn post_create_doc(v: Value) -> Result<PostCreate, CliError> {
     let Value::Object(mut m) = strip_nulls(v) else {
         return Err(CliError::Upstream("post-create is not an object".into()));
     };
-    let mut take = |k: &str| m.remove(k).and_then(|v| v.as_str().map(str::to_string));
+    // `shift_remove`: `remove` under preserve_order swaps the last entry
+    // into the hole, which scrambles the extras.
+    let mut take = |k: &str| m.shift_remove(k).and_then(|v| v.as_str().map(str::to_string));
     let mut doc = PostCreate::new(
         &take("platform").unwrap_or_default(),
         &take("status").unwrap_or_default(),
@@ -676,8 +678,13 @@ fn emit_created(ctx: &Ctx, v: Value) -> Result<(), CliError> {
     doc.scheduled_at = take("scheduled_at");
     doc.caption = take("caption");
     doc.video = take("video");
-    m.remove("dry_run");
+    m.shift_remove("dry_run");
     doc.extra = m;
+    Ok(doc)
+}
+
+fn emit_created(ctx: &Ctx, v: Value) -> Result<(), CliError> {
+    let doc = post_create_doc(v)?;
     output::emit(ctx.json(), "post-create", to_json(&doc)?, |v| {
         let place = v["platform"].as_str().unwrap_or("-");
         let id = v["id"].as_str().unwrap_or("-");
@@ -1173,6 +1180,19 @@ fn publish(ctx: &Ctx, a: &PublishArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_create_keeps_meta_s_fields_in_order() {
+        let v = json!({
+            "platform": "instagram", "status": "dry_run", "dry_run": true,
+            "kind": "reel", "caption": "x", "width": 1080, "id": null,
+            "height": 1920, "video": "a.mp4", "seconds": 6.0, "would": "publish",
+        });
+        let doc = post_create_doc(v).unwrap();
+        assert!(doc.dry_run && doc.id.is_none());
+        let keys: Vec<&str> = doc.extra.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["kind", "width", "height", "seconds", "would"]);
+    }
     use serde_json::json;
 
     #[test]
