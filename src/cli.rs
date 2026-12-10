@@ -386,9 +386,10 @@ pub struct SetR2Args {
 
 #[derive(Args, Debug)]
 pub struct HostingStatusArgs {
-    /// Also list the bucket with the stored token, and read a video's
-    /// public address when the bucket holds one: requests to R2, which
-    /// read the Keychain.
+    /// Also list the bucket with the stored token, read its lifecycle rules
+    /// (a warning when none deletes `threads/`), and read a video's public
+    /// address when the bucket holds one: requests to R2, which read the
+    /// Keychain.
     #[arg(long)]
     pub check: bool,
 }

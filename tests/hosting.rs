@@ -277,6 +277,12 @@ fn only_the_same_young_object_is_used_again() {
         (Object::aged(file.clone(), 13 * hour), true, "the file, 13 hours old"),
         (Object::aged(file[1..].to_vec(), hour), true, "another size"),
         (Object::aged(other.clone(), hour), true, "the size, another MD5"),
+        (
+            Object::aged(file.clone(), hour).etag_as("0123456789abcdef0123456789abcdef-2"),
+            true,
+            "a multipart ETag",
+        ),
+        (Object::aged(file.clone(), hour).etag_as(""), true, "no ETag"),
     ] {
         env.server.set(|s| {
             s.objects.clear();

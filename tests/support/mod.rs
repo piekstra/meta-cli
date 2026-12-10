@@ -160,6 +160,8 @@ pub struct Object {
     pub content_type: String,
     /// `Last-Modified`, as an HTTP date.
     pub modified: String,
+    /// The ETag a HEAD reports in place of the MD5; empty for none.
+    pub etag_as: Option<String>,
 }
 
 impl Object {
@@ -170,6 +172,15 @@ impl Object {
             bytes,
             content_type: "video/mp4".into(),
             modified: http_date(at),
+            etag_as: None,
+        }
+    }
+
+    /// The same object, its HEAD reporting `etag` ("" for no ETag).
+    pub fn etag_as(self, etag: &str) -> Object {
+        Object {
+            etag_as: Some(etag.into()),
+            ..self
         }
     }
 
@@ -613,9 +624,12 @@ impl Raw {
         let mut r = Raw::new(status);
         r.headers = vec![
             ("Content-Type".into(), o.content_type.clone()),
-            ("ETag".into(), format!("\"{}\"", o.etag())),
             ("Last-Modified".into(), o.modified.clone()),
         ];
+        let etag = o.etag_as.clone().unwrap_or_else(|| o.etag());
+        if !etag.is_empty() {
+            r.headers.push(("ETag".into(), format!("\"{etag}\"")));
+        }
         r.content_length = Some(o.bytes.len());
         r
     }
@@ -703,6 +717,7 @@ fn storage(req: &Req, st: &mut State) -> Raw {
                 bytes: req.bytes.clone(),
                 content_type: req.header("Content-Type").unwrap_or("").to_string(),
                 modified: http_date(jiff::Timestamp::now()),
+                etag_as: None,
             };
             let etag = st.put_etag.clone().unwrap_or_else(|| o.etag());
             let mut r = Raw::new(200);

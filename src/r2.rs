@@ -357,12 +357,20 @@ pub enum Lifecycle {
 
 /// The fewest `Expiration` days of the enabled rules in a
 /// `LifecycleConfiguration` that cover `key_prefix`: a rule's prefix (in its
-/// `Filter` or on its own) is empty or begins it.
+/// `Filter` or on its own) is empty or begins it, and it filters on nothing
+/// else. A rule limited by a tag or an object size may leave a video, so it
+/// does not count.
 pub fn expiry_days(xml: &str, key_prefix: &str) -> Option<u64> {
     xml.split("<Rule>")
         .skip(1)
         .filter_map(|rule| {
             let rule = rule.split("</Rule>").next().unwrap_or("");
+            let narrowed = ["<Tag>", "<ObjectSizeGreaterThan>", "<ObjectSizeLessThan>"]
+                .iter()
+                .any(|t| rule.contains(t));
+            if narrowed {
+                return None;
+            }
             let enabled = xml_text(rule, "Status").as_deref() == Some("Enabled");
             let prefix = xml_text(rule, "Prefix").unwrap_or_default();
             let expiration = xml_text(rule, "Expiration")?;
@@ -633,6 +641,30 @@ mod tests {
                 KEY_PREFIX
             ),
             Some(1)
+        );
+        // A rule also limited by a tag or a size may leave a video.
+        let narrowed = |filter: &str| {
+            format!(
+                "<Rule><ID>n</ID><Filter><And><Prefix>threads/</Prefix>{filter}</And></Filter>\
+                 <Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule>"
+            )
+        };
+        for filter in [
+            "<Tag><Key>keep</Key><Value>no</Value></Tag>",
+            "<ObjectSizeGreaterThan>1024</ObjectSizeGreaterThan>",
+            "<ObjectSizeLessThan>1024</ObjectSizeLessThan>",
+        ] {
+            assert_eq!(expiry_days(&xml(&[narrowed(filter)]), KEY_PREFIX), None, "{filter}");
+        }
+        assert_eq!(
+            expiry_days(
+                &xml(&[
+                    narrowed("<Tag><Key>k</Key><Value>v</Value></Tag>"),
+                    rule("", "Enabled", 3)
+                ]),
+                KEY_PREFIX
+            ),
+            Some(3)
         );
         // A rule that only aborts multipart uploads deletes nothing.
         let abort = "<Rule><ID>m</ID><Status>Enabled</Status><AbortIncompleteMultipartUpload>\
