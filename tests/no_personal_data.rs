@@ -12,14 +12,25 @@ fn root() -> &'static str {
 }
 
 /// The files a commit would carry: tracked ones, and new ones git does not
-/// ignore, so a file is scanned before its first commit, not after.
+/// ignore, so a file is scanned before its first commit, not after. Empty
+/// only outside a git checkout (a packaged crate); in one, a git that fails
+/// fails the test rather than leaving nothing to scan.
 fn tracked_files() -> Vec<String> {
+    if !std::path::Path::new(root()).join(".git").exists() {
+        return Vec::new();
+    }
     let out = Command::new("git")
         .args(["ls-files", "--cached", "--others", "--exclude-standard"])
         .current_dir(root())
         .output()
-        .expect("git ls-files");
-    String::from_utf8_lossy(&out.stdout)
+        .expect("git runs in a git checkout");
+    assert!(
+        out.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("git lists paths as UTF-8")
         .lines()
         .map(str::to_string)
         .collect()
