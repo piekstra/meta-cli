@@ -38,7 +38,7 @@ pub fn set_r2_hint() -> String {
 }
 
 fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
-    let given = a.account_id.is_some() || a.bucket.is_some() || a.public_url.is_some() || a.stdin;
+    let given = a.account_id.is_some() || a.bucket.is_some() || a.public_url.is_some() || a.access_key_id.is_some();
     if !given {
         return Err(CliError::Usage(
             "give the bucket's settings (--account-id, --bucket, --public-url), its token (--access-key-id \
@@ -86,12 +86,18 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
                 .with_remedy(set_r2_hint()),
         );
     };
+    // clap keeps the two together; a half is refused here too, never dropped.
     let creds = match (&a.access_key_id, a.stdin) {
         (Some(id), true) => Some(R2Credentials {
             access_key_id: check_access_key_id(id)?,
             secret_access_key: read_secret()?.expose().to_string(),
         }),
-        _ => None,
+        (None, false) => None,
+        _ => {
+            return Err(CliError::Usage(
+                "--access-key-id and --stdin go together: the id as the flag, the secret on standard input".into(),
+            ))
+        }
     };
     let store = ctx.store()?;
     if let Some(c) = &creds {
@@ -190,6 +196,12 @@ fn status(ctx: &Ctx, a: &HostingStatusArgs) -> Result<(), CliError> {
             ),
             (None, _) => {}
         }
+        if let Some(d) = v["lifecycle_days"].as_u64() {
+            println!("A lifecycle rule deletes its videos {d} day(s) after upload.");
+        }
+        for w in output::rows_of(v, "warnings") {
+            eprintln!("warning: {}", w["message"].as_str().unwrap_or(""));
+        }
     });
     if code != 0 {
         std::process::exit(code);
@@ -197,15 +209,50 @@ fn status(ctx: &Ctx, a: &HostingStatusArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// List the bucket with the token, and when it holds a video, read that
-/// video's public address.
+/// List the bucket with the token, read its lifecycle rules, and when it
+/// holds a video, read that video's public address. A bucket whose rules do
+/// not delete meta's objects, or cannot be read, is a warning: the token
+/// works, and the videos may stay public.
 fn check(ctx: &Ctx, store: &store::Store, settings: &R2Settings) -> Result<Vec<(&'static str, Value)>, CliError> {
     let creds = store.r2()?.ok_or_else(no_token)?;
     let hosts = ctx.hosts(&ctx.config()?);
     let transport = BlockingTransport::new()?;
     let bucket = Bucket::new(&transport, hosts.r2_endpoint(&settings.account_id), settings, &creds);
     let mut out = Vec::new();
-    if let Some((key, size)) = bucket.first()? {
+    let listed = bucket.first()?;
+    let rule = "the bucket > Settings > Object Lifecycle Rules: delete objects 1 day after upload";
+    let warning = match bucket.lifecycle() {
+        r2::Lifecycle::Expires(days) => {
+            out.push(("lifecycle", "expires".into()));
+            out.push(("lifecycle_days", days.into()));
+            None
+        }
+        r2::Lifecycle::None => {
+            out.push(("lifecycle", "none".into()));
+            Some(json!({
+                "code": "no-lifecycle-rule",
+                "message": format!(
+                    "no lifecycle rule deletes objects under {}: each video stays public until someone deletes \
+                     it ({rule})",
+                    r2::KEY_PREFIX
+                ),
+            }))
+        }
+        r2::Lifecycle::Unreadable(why) => {
+            out.push(("lifecycle", "unreadable".into()));
+            Some(json!({
+                "code": "lifecycle-unreadable",
+                "message": format!(
+                    "the token cannot read the bucket's lifecycle rules ({why}); check in the dashboard that \
+                     {rule}"
+                ),
+            }))
+        }
+    };
+    if let Some(w) = warning {
+        out.push(("warnings", json!([w])));
+    }
+    if let Some((key, size)) = listed {
         let url = r2::public_url(settings, &key);
         out.push(("public_checked", url.clone().into()));
         r2::check_public(&transport, &hosts.public(&url), &url, size)?;

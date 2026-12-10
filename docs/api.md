@@ -227,12 +227,23 @@ yet. The points marked **unverified** are to check on the first real post.
 - `PUT /<bucket>/<key>` with the file as the body and `Content-Type`
   (`video/mp4`): 200 with `ETag`. For a single-part upload the ETag is the
   body's MD5 in quotes, as on S3 (**unverified** on R2); meta compares it
-  with the file's. R2 takes a single PUT of up to 5 GB; meta sends at most
+  with the file's, and reuses an object only when its ETag is that MD5. A
+  multipart upload's ETag (`<hex>-<parts>`) says nothing of the content, so
+  such an object is sent again. R2 takes a single PUT of up to 5 GB; meta sends at most
   300 MB.
 - `GET /<bucket>?list-type=2&max-keys=1&prefix=threads%2F`
   (ListObjectsV2): `hosting status --check` lists one key to prove the token
   reads the bucket. An Object Read & Write token may list, read and write
-  objects in the buckets it names, and nothing else.
+  objects in the buckets it names, and nothing else. A `Key` without a
+  `Size` is exit 5.
+- `GET /<bucket>?lifecycle=` (GetBucketLifecycleConfiguration):
+  `hosting status --check` reads the rules and reports the fewest
+  `Expiration` `Days` of an enabled rule whose prefix is empty or begins
+  `threads/`. 404 `NoSuchLifecycleConfiguration` means none. R2 gives a new
+  bucket a rule that only aborts unfinished multipart uploads, which deletes
+  nothing. **Unverified**: whether an Object Read & Write token may read the
+  rules (they are bucket settings); meta takes any refusal as "could not
+  read" and warns, so `--check` still passes.
 - Errors are XML, `<Error><Code>…</Code><Message>…</Message></Error>`:
   `SignatureDoesNotMatch`, `InvalidAccessKeyId` and `AccessDenied` with 403
   (exit 3, `hosting set-r2` again); `RequestTimeTooSkewed` with 403 when the

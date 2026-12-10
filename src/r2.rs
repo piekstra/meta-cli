@@ -132,15 +132,14 @@ impl Head {
     }
 
     /// Whether this object is the file and young enough to use again: the
-    /// same size, the same MD5 when its ETag is one (a single-part upload's),
-    /// and uploaded less than [`REUSE_WITHIN`] ago.
+    /// same size, an ETag that is the file's MD5 (meta's single-part PUT
+    /// gives one), and uploaded less than [`REUSE_WITHIN`] ago. Any other
+    /// ETag, a multipart one included, proves nothing about the content, so
+    /// the file is sent again.
     pub fn reusable(&self, fp: &Fingerprint, now: u64) -> bool {
-        let same_md5 = match self.etag.as_deref() {
-            Some(e) if e.len() == 32 && e.bytes().all(|b| b.is_ascii_hexdigit()) => e == fp.md5,
-            Some(e) => e.contains('-'),
-            None => false,
-        };
-        self.len == Some(fp.len) && same_md5 && self.modified.is_some_and(|t| now.saturating_sub(t) < REUSE_WITHIN)
+        self.len == Some(fp.len)
+            && self.etag.as_deref() == Some(fp.md5.as_str())
+            && self.modified.is_some_and(|t| now.saturating_sub(t) < REUSE_WITHIN)
     }
 }
 
@@ -181,8 +180,13 @@ impl<'a, T: Transport> Bucket<'a, T> {
         )
     }
 
-    /// One signed request, signed again and retried on a transient answer.
-    fn send(&self, build: impl Fn() -> HttpRequest, payload_hash: &str) -> Result<HttpResponse, CliError> {
+    /// One signed request, built and signed again for each try, and retried
+    /// on a transient answer.
+    fn send(
+        &self,
+        build: impl Fn() -> Result<HttpRequest, CliError>,
+        payload_hash: &str,
+    ) -> Result<HttpResponse, CliError> {
         let creds = Credentials {
             access_key_id: &self.creds.access_key_id,
             secret_access_key: &self.creds.secret_access_key,
@@ -190,7 +194,7 @@ impl<'a, T: Transport> Bucket<'a, T> {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let req = build();
+            let req = build()?;
             require_secure_url(&req.url)?;
             let signed = sigv4::sign(
                 req,
@@ -213,7 +217,7 @@ impl<'a, T: Transport> Bucket<'a, T> {
     /// The object at `key`, or `None` when there is none.
     pub fn head(&self, key: &str) -> Result<Option<Head>, CliError> {
         let url = self.url(key);
-        let resp = self.send(|| HttpRequest::new("HEAD", url.clone()), sigv4::EMPTY_SHA256)?;
+        let resp = self.send(|| Ok(HttpRequest::new("HEAD", url.clone())), sigv4::EMPTY_SHA256)?;
         match resp.status {
             200 => Ok(Some(Head::of(&resp))),
             404 => Ok(None),
@@ -221,17 +225,27 @@ impl<'a, T: Transport> Bucket<'a, T> {
         }
     }
 
-    /// Put `bytes` at `key`, and check that R2 kept what was sent: a
-    /// single-part upload's ETag is its MD5.
-    pub fn put(&self, key: &str, bytes: Vec<u8>, content_type: &str, fp: &Fingerprint) -> Result<(), CliError> {
+    /// Put the file at `path`, whose checksums are `fp`, at `key`, and check
+    /// that R2 kept what was sent: a single-part upload's ETag is its MD5.
+    /// Each try reads the file again, so one copy is held at a time, and
+    /// sends it only when it is still the file `fp` was taken of: the one
+    /// the post was checked with.
+    pub fn put(&self, key: &str, path: &Path, content_type: &str, fp: &Fingerprint) -> Result<(), CliError> {
         let url = self.url(key);
         let timeout = crate::upload::timeout_for(fp.len);
         let resp = self.send(
             || {
-                HttpRequest::new("PUT", url.clone())
+                let bytes = std::fs::read(path).map_err(|e| CliError::Usage(format!("{}: {e}", path.display())))?;
+                if bytes.len() as u64 != fp.len || sigv4::sha256_hex(&bytes) != fp.sha256 {
+                    return Err(CliError::Usage(format!(
+                        "{} changed after meta checked it; run `posts create` again",
+                        path.display()
+                    )));
+                }
+                Ok(HttpRequest::new("PUT", url.clone())
                     .header("Content-Type", content_type)
-                    .bytes(bytes.clone())
-                    .timeout(timeout)
+                    .bytes(bytes)
+                    .timeout(timeout))
             },
             &fp.sha256,
         )?;
@@ -260,15 +274,36 @@ impl<'a, T: Transport> Bucket<'a, T> {
             self.endpoint,
             sigv4::uri_encode(&self.settings.bucket, false)
         );
-        let resp = self.send(|| HttpRequest::get(url.clone()), sigv4::EMPTY_SHA256)?;
+        let resp = self.send(|| Ok(HttpRequest::get(url.clone())), sigv4::EMPTY_SHA256)?;
         if resp.status != 200 {
             return Err(self.refused(&resp, "the listing"));
         }
         let Some(key) = xml_text(&resp.body, "Key") else {
             return Ok(None);
         };
-        let size = xml_text(&resp.body, "Size").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let size = xml_text(&resp.body, "Size")
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| CliError::Upstream(format!("R2 listed {key} without a size")))?;
         Ok(Some((key, size)))
+    }
+
+    /// The bucket's lifecycle rules as they bear on [`KEY_PREFIX`]: the
+    /// fewest days after which an enabled rule deletes objects there.
+    pub fn lifecycle(&self) -> Lifecycle {
+        let url = format!(
+            "{}/{}?lifecycle=",
+            self.endpoint,
+            sigv4::uri_encode(&self.settings.bucket, false)
+        );
+        match self.send(|| Ok(HttpRequest::get(url.clone())), sigv4::EMPTY_SHA256) {
+            Ok(r) if r.status == 200 => match expiry_days(&r.body, KEY_PREFIX) {
+                Some(days) => Lifecycle::Expires(days),
+                None => Lifecycle::None,
+            },
+            Ok(r) if r.status == 404 => Lifecycle::None,
+            Ok(r) => Lifecycle::Unreadable(format!("R2 answered {}", r.status)),
+            Err(e) => Lifecycle::Unreadable(e.message().to_string()),
+        }
     }
 
     /// An R2 refusal as the error a person can act on.
@@ -308,6 +343,35 @@ fn pause(attempt: u32) -> Duration {
     Duration::from_secs(1 << attempt)
 }
 
+/// What a bucket's lifecycle rules do to meta's objects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+    /// An enabled rule deletes them this many days after upload.
+    Expires(u64),
+    /// No rule deletes them: they stay public until someone deletes them.
+    None,
+    /// The rules could not be read (an Object Read & Write token may not
+    /// read the bucket's settings), with why.
+    Unreadable(String),
+}
+
+/// The fewest `Expiration` days of the enabled rules in a
+/// `LifecycleConfiguration` that cover `key_prefix`: a rule's prefix (in its
+/// `Filter` or on its own) is empty or begins it.
+pub fn expiry_days(xml: &str, key_prefix: &str) -> Option<u64> {
+    xml.split("<Rule>")
+        .skip(1)
+        .filter_map(|rule| {
+            let rule = rule.split("</Rule>").next().unwrap_or("");
+            let enabled = xml_text(rule, "Status").as_deref() == Some("Enabled");
+            let prefix = xml_text(rule, "Prefix").unwrap_or_default();
+            let expiration = xml_text(rule, "Expiration")?;
+            let days: u64 = xml_text(&expiration, "Days")?.trim().parse().ok()?;
+            (enabled && key_prefix.starts_with(&prefix)).then_some(days)
+        })
+        .min()
+}
+
 /// The text of the first `<tag>` in an S3 XML answer, unescaped.
 fn xml_text(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
@@ -331,22 +395,22 @@ pub struct Hosted {
     pub uploaded: bool,
 }
 
-/// Put the video in the bucket unless it is there already, then check that
-/// its public address serves it. `probe` maps the public address to the one
-/// read (itself, or a test's).
+/// Put the video at `path`, whose checksums the post's checks took as `fp`,
+/// in the bucket unless it is there already, then check that its public
+/// address serves it. `probe` maps the public address to the one read
+/// (itself, or a test's).
 pub fn host_video<T: Transport>(
     bucket: &Bucket<'_, T>,
     probe: impl Fn(&str) -> String,
     path: &Path,
-    bytes: Vec<u8>,
+    fp: &Fingerprint,
     note: impl Fn(&str),
 ) -> Result<Hosted, CliError> {
-    let fp = Fingerprint::of_bytes(&bytes);
     let (ext, content_type) = file_type(path);
     let key = fp.key(ext);
     let url = public_url(bucket.settings, &key);
     let uploaded = match bucket.head(&key)? {
-        Some(h) if h.reusable(&fp, now()) => {
+        Some(h) if h.reusable(fp, now()) => {
             note(&format!("R2 already holds {key}; sending nothing."));
             false
         }
@@ -356,7 +420,7 @@ pub fn host_video<T: Transport>(
                 path.display(),
                 fp.len / 1024
             ));
-            bucket.put(&key, bytes, content_type, &fp)?;
+            bucket.put(&key, path, content_type, fp)?;
             true
         }
     };
@@ -482,13 +546,18 @@ mod tests {
             "another MD5"
         );
         assert!(
-            Head {
+            !Head {
                 etag: Some("0123456789abcdef0123456789abcdef-2".into()),
                 ..head.clone()
             }
             .reusable(&fp, now),
-            "a multipart ETag is no MD5"
+            "a multipart ETag proves nothing"
         );
+        assert!(!Head {
+            etag: None,
+            ..head.clone()
+        }
+        .reusable(&fp, now));
         assert!(
             !Head {
                 modified: Some(now - REUSE_WITHIN),
@@ -498,6 +567,77 @@ mod tests {
             "near its lifecycle deletion"
         );
         assert!(!Head { modified: None, ..head }.reusable(&fp, now));
+    }
+
+    /// Answers a PUT with the body's MD5 as its ETag, and counts requests.
+    struct Store(std::cell::Cell<usize>);
+
+    impl Transport for Store {
+        async fn send(&self, request: HttpRequest) -> Result<HttpResponse, CliError> {
+            self.0.set(self.0.get() + 1);
+            let md5 = Fingerprint::of_bytes(request.bytes.as_deref().unwrap_or_default()).md5;
+            let mut resp = HttpResponse::new(200, "");
+            resp.headers.push(("etag".into(), format!("\"{md5}\"")));
+            Ok(resp)
+        }
+    }
+
+    #[test]
+    fn only_the_file_that_was_checked_is_sent() {
+        let dir = std::env::temp_dir().join(format!("meta-r2-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cabin.mp4");
+        std::fs::write(&path, b"checked").unwrap();
+        let fp = Fingerprint::of_file(&path).unwrap();
+        let settings = R2Settings {
+            account_id: "abcdefabcdefabcdabcdefabcdefabcd".into(),
+            bucket: "example-threads-videos".into(),
+            public_url: "https://videos.example.com".into(),
+        };
+        let creds = R2Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+        };
+        let transport = Store(std::cell::Cell::new(0));
+        let bucket = Bucket::new(&transport, "https://r2.example.com".into(), &settings, &creds);
+        bucket.put(&fp.key("mp4"), &path, "video/mp4", &fp).unwrap();
+        assert_eq!(transport.0.get(), 1);
+
+        // The same length, other content: refused before anything is sent.
+        std::fs::write(&path, b"changed").unwrap();
+        let e = bucket.put(&fp.key("mp4"), &path, "video/mp4", &fp).unwrap_err();
+        assert_eq!((e.exit_code(), transport.0.get()), (2, 1), "{e:?}");
+        assert!(e.message().contains("changed after meta checked it"), "{e:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lifecycle_rule_covers_the_prefix_or_not() {
+        let rule = |prefix: &str, status: &str, days: u64| {
+            format!(
+                "<Rule><ID>r</ID><Filter><Prefix>{prefix}</Prefix></Filter><Status>{status}</Status>\
+                 <Expiration><Days>{days}</Days></Expiration></Rule>"
+            )
+        };
+        let xml = |rules: &[String]| format!("<LifecycleConfiguration>{}</LifecycleConfiguration>", rules.concat());
+        assert_eq!(expiry_days(&xml(&[rule("", "Enabled", 1)]), KEY_PREFIX), Some(1));
+        assert_eq!(
+            expiry_days(&xml(&[rule("threads/", "Enabled", 2)]), KEY_PREFIX),
+            Some(2)
+        );
+        assert_eq!(expiry_days(&xml(&[rule("other/", "Enabled", 1)]), KEY_PREFIX), None);
+        assert_eq!(expiry_days(&xml(&[rule("", "Disabled", 1)]), KEY_PREFIX), None);
+        assert_eq!(
+            expiry_days(
+                &xml(&[rule("", "Enabled", 7), rule("threads/", "Enabled", 1)]),
+                KEY_PREFIX
+            ),
+            Some(1)
+        );
+        // A rule that only aborts multipart uploads deletes nothing.
+        let abort = "<Rule><ID>m</ID><Status>Enabled</Status><AbortIncompleteMultipartUpload>\
+                     <DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>";
+        assert_eq!(expiry_days(&xml(&[abort.to_string()]), KEY_PREFIX), None);
     }
 
     #[test]

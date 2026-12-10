@@ -111,12 +111,15 @@ of them.
     op read op://Private/R2/secret-access-key | meta hosting set-r2 \
       --account-id <ACCOUNT_ID> --bucket <BUCKET> \
       --public-url https://pub-<hash>.r2.dev --access-key-id <ACCESS_KEY_ID> --stdin
-    meta hosting status --check    # lists the bucket with the token
+    meta hosting status --check    # lists the bucket and reads its lifecycle rule
     ```
 
     The account id, the bucket and its address go in the config; the
     token's key id and secret go in the Keychain vault. `meta hosting status`
-    reads only the config. `meta hosting set-r2` takes any part again alone,
+    reads only the config. `--check` lists the bucket with the token, reads
+    its lifecycle rules and warns when none deletes the videos or the token
+    may not read them; then check step 16 in the dashboard.
+    `meta hosting set-r2` takes any part again alone,
     such as a new `--public-url` or a new token. `meta hosting unset` removes
     both.
 
@@ -159,8 +162,9 @@ checks everything (the video, the caption, the time) and sends nothing.
 A Threads post without `--video-url` goes through the R2 bucket. meta names
 the object after the file's content, `threads/<16 hex digits of its
 SHA-256>.mp4`. It asks R2 for that object first and sends the file only when
-the bucket lacks it, holds a different file, or holds one more than 12 hours
-old, which the lifecycle rule may delete during the post. Then it reads the
+the bucket lacks it, holds one whose size or MD5 differs, or holds one more
+than 12 hours old, which the lifecycle rule may delete during the post. It
+sends only the file it checked: one changed since is exit 2. Then it reads the
 public address, and only when that serves the file does it ask Threads for
 the post. An address that does not serve it is exit 5 with
 `reason: not_public`, before anything reaches Threads; the bucket's public

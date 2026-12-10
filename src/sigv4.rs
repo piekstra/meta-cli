@@ -54,8 +54,12 @@ fn hmac(key: &[u8], data: &str) -> Vec<u8> {
 /// S3's URI encoding: every byte but `A-Z a-z 0-9 - . _ ~` as `%XX`, and `/`
 /// kept as it is when `keep_slash` (an object key in a path).
 pub fn uri_encode(s: &str, keep_slash: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
+    encode_bytes(s.as_bytes(), keep_slash)
+}
+
+fn encode_bytes(bytes: &[u8], keep_slash: bool) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
         let plain = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') || (keep_slash && b == b'/');
         if plain {
             out.push(b as char);
@@ -66,22 +70,31 @@ pub fn uri_encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
-/// `%XX` sequences as their bytes; anything else as it is.
-fn uri_decode(s: &str) -> String {
+/// `%XX` sequences as their bytes; anything else, a `%` without two hex
+/// digits after it included, as it is.
+fn uri_decode(s: &str) -> Vec<u8> {
+    fn nibble(b: u8) -> Option<u8> {
+        (b as char).to_digit(16).map(|d| d as u8)
+    }
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
-            let digits = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("00");
-            out.push(u8::from_str_radix(digits, 16).unwrap_or(0));
-            i += 3;
-            continue;
+        let pair = (b[i] == b'%')
+            .then(|| Some((nibble(*b.get(i + 1)?)?, nibble(*b.get(i + 2)?)?)))
+            .flatten();
+        match pair {
+            Some((hi, lo)) => {
+                out.push(hi << 4 | lo);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
         }
-        out.push(b[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// An absolute URL's host (with its port, as the `Host` header carries it),
@@ -107,7 +120,7 @@ pub fn canonical_query(query: &str) -> String {
         .filter(|p| !p.is_empty())
         .map(|p| {
             let (n, v) = p.split_once('=').unwrap_or((p, ""));
-            (uri_encode(&uri_decode(n), false), uri_encode(&uri_decode(v), false))
+            (encode_bytes(&uri_decode(n), false), encode_bytes(&uri_decode(v), false))
         })
         .collect();
     pairs.sort();
@@ -185,7 +198,8 @@ pub fn sign(
     let mut headers = vec![("host".to_string(), host)];
     headers.extend(req.headers.iter().cloned());
     let (canonical, signed) = canonical_request(&req.method, &path, &query, &headers, payload_hash);
-    let date = &amz_date[..amz_date.len().min(8)];
+    // `YYYYMMDD`, the first 8 of `amz_date`'s ASCII ([`amz_date`] makes it).
+    let date = amz_date.get(..8).unwrap_or(amz_date);
     let cs = credential_scope(date, scope);
     let sig = signature(
         creds.secret_access_key,
@@ -289,6 +303,21 @@ mod tests {
         let req = HttpRequest::get("https://examplebucket.s3.amazonaws.com/?prefix=J&max-keys=2");
         assert!(signed(req, EMPTY_SHA256)
             .ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"));
+    }
+
+    #[test]
+    fn encoding_is_s3_s_byte_for_byte() {
+        assert_eq!(uri_encode("threads/a b~c.mp4", true), "threads/a%20b~c.mp4");
+        assert_eq!(uri_encode("threads/", false), "threads%2F");
+        assert_eq!(uri_encode("caf\u{e9}", false), "caf%C3%A9");
+        assert_eq!(uri_encode("100%", false), "100%25");
+        // A query is decoded, then encoded again: what was sent encoded
+        // stays so, and a bare or broken `%` is a `%` byte.
+        assert_eq!(canonical_query("v=caf%C3%A9"), "v=caf%C3%A9");
+        assert_eq!(canonical_query("v=caf\u{e9}"), "v=caf%C3%A9");
+        assert_eq!(canonical_query("v=100%"), "v=100%25");
+        assert_eq!(canonical_query("v=%zz"), "v=%25zz");
+        assert_eq!(canonical_query("v=%FF"), "v=%FF");
     }
 
     #[test]

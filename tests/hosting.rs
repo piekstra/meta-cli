@@ -9,7 +9,7 @@ mod support;
 use pk_cli_social::PostCreate;
 use serde_json::Value;
 use sha2::Digest;
-use support::{social, Env, R2_ACCOUNT, R2_BUCKET, R2_KEY_ID, R2_PUBLIC, R2_SECRET, THREADS_USER};
+use support::{social, Env, Object, R2_ACCOUNT, R2_BUCKET, R2_KEY_ID, R2_PUBLIC, R2_SECRET, THREADS_USER};
 
 /// The key and public address a file gets: its SHA-256's first 16 hex
 /// digits under `threads/`.
@@ -240,7 +240,8 @@ fn a_threads_post_puts_the_video_in_r2_and_gives_threads_its_public_address() {
     assert_eq!(v["hosted"]["uploaded"], true, "{v}");
     assert_eq!(r2_requests(&env, "PUT").len(), 2);
 
-    // status --check lists the bucket and reads the video's public address.
+    // status --check lists the bucket, reads its lifecycle rule and the
+    // video's public address.
     let (code, v) = env.json(&["hosting", "status", "--check"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(
@@ -251,6 +252,111 @@ fn a_threads_post_puts_the_video_in_r2_and_gives_threads_its_public_address() {
         ),
         (Some(true), Some(true), Some(url.as_str()))
     );
+    assert_eq!(
+        (v["lifecycle"].as_str(), v["lifecycle_days"].as_u64()),
+        (Some("expires"), Some(1)),
+        "{v}"
+    );
+    assert!(v.get("warnings").is_none(), "{v}");
+}
+
+#[test]
+fn only_the_same_young_object_is_used_again() {
+    let env = Env::signed_in().with_hosting();
+    let clip = env.video("cabin.mp4", 1080, 1920, 15, true);
+    let path = clip.to_str().unwrap();
+    let (key, _) = key_of(&clip);
+    let file = std::fs::read(&clip).unwrap();
+    let mut other = file.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let hour = 3600;
+    // What the bucket holds under the file's key, and whether meta sends
+    // the file again.
+    for (held, sent, why) in [
+        (Object::aged(file.clone(), hour), false, "the file, an hour old"),
+        (Object::aged(file.clone(), 13 * hour), true, "the file, 13 hours old"),
+        (Object::aged(file[1..].to_vec(), hour), true, "another size"),
+        (Object::aged(other.clone(), hour), true, "the size, another MD5"),
+    ] {
+        env.server.set(|s| {
+            s.objects.clear();
+            s.objects.insert(key.clone(), held);
+        });
+        let puts = r2_requests(&env, "PUT").len();
+        let (code, v) = post_threads(&env, path, &[]);
+        assert_eq!(code, 0, "{why}: {v}");
+        assert_eq!(v["hosted"]["uploaded"].as_bool(), Some(sent), "{why}: {v}");
+        assert_eq!(r2_requests(&env, "PUT").len() - puts, usize::from(sent), "{why}");
+        assert_eq!(env.server.state.lock().unwrap().objects[&key].bytes, file, "{why}");
+    }
+}
+
+#[test]
+fn an_upload_r2_stored_otherwise_is_exit_5_before_any_container() {
+    let env = Env::signed_in().with_hosting();
+    env.server
+        .set(|s| s.put_etag = Some("d41d8cd98f00b204e9800998ecf8427e".into()));
+    let clip = env.video("cabin.mp4", 1080, 1920, 15, true);
+    let (code, v) = post_threads(&env, clip.to_str().unwrap(), &[]);
+    assert_eq!(code, 5, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("MD5"), "{v}");
+    assert!(env.server.requests().iter().all(|r| !r.path.starts_with("/public/")));
+    assert!(env.server.sent("POST", &format!("{THREADS_USER}/threads")).is_empty());
+}
+
+#[test]
+fn a_host_without_head_is_read_with_a_one_byte_get() {
+    let env = Env::signed_in().with_hosting();
+    env.server.set(|s| s.public_head_status = Some(405));
+    let clip = env.video("cabin.mp4", 1080, 1920, 15, true);
+    let (code, v) = post_threads(&env, clip.to_str().unwrap(), &[]);
+    assert_eq!(code, 0, "{v}");
+    let probes: Vec<_> = env
+        .server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.starts_with("/public/"))
+        .collect();
+    assert_eq!(
+        probes.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(),
+        ["HEAD", "GET"]
+    );
+    assert_eq!(probes[1].header("Range"), Some("bytes=0-0"));
+}
+
+#[test]
+fn a_public_address_serving_another_length_is_exit_5() {
+    let env = Env::signed_in().with_hosting();
+    env.server.set(|s| s.public_length = Some(1));
+    let clip = env.video("cabin.mp4", 1080, 1920, 15, true);
+    let (code, v) = post_threads(&env, clip.to_str().unwrap(), &[]);
+    assert_eq!(code, 5, "{v}");
+    assert_eq!(v["error"]["reason"], "not_public", "{v}");
+    assert!(env.server.sent("POST", &format!("{THREADS_USER}/threads")).is_empty());
+}
+
+#[test]
+fn status_check_warns_when_no_lifecycle_rule_deletes_the_videos() {
+    let env = Env::signed_in().with_hosting();
+    for (status, lifecycle, code) in [
+        (404, "none", "no-lifecycle-rule"),
+        (403, "unreadable", "lifecycle-unreadable"),
+    ] {
+        env.server.set(|s| s.lifecycle_status = Some(status));
+        let (exit, v) = env.json(&["hosting", "status", "--check"]);
+        assert_eq!(exit, 0, "a warning, not a failure: {v}");
+        assert_eq!(v["valid"], true, "{v}");
+        assert_eq!(v["lifecycle"], lifecycle, "{v}");
+        assert!(v.get("lifecycle_days").is_none(), "{v}");
+        assert_eq!(v["warnings"][0]["code"], code, "{v}");
+        assert!(
+            v["warnings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Object Lifecycle Rules"),
+            "{v}"
+        );
+    }
 }
 
 #[test]

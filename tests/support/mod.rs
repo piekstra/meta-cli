@@ -141,6 +141,16 @@ pub struct State {
     pub objects: BTreeMap<String, Object>,
     /// The bucket's public address answers this status to everything.
     pub public_status: Option<u16>,
+    /// The public address answers this status to a HEAD only.
+    pub public_head_status: Option<u16>,
+    /// The public address reports this length for every object.
+    pub public_length: Option<usize>,
+    /// R2 answers a PUT with this ETag instead of the body's MD5.
+    pub put_etag: Option<String>,
+    /// R2 answers a lifecycle read with this status instead of the rule in
+    /// `r2/lifecycle.xml`: 404 for a bucket with none, 403 for a token that
+    /// may not read it.
+    pub lifecycle_status: Option<u16>,
 }
 
 /// An object in the stand-in's R2 bucket.
@@ -153,6 +163,16 @@ pub struct Object {
 }
 
 impl Object {
+    /// An object of these bytes, uploaded `age_secs` ago.
+    pub fn aged(bytes: Vec<u8>, age_secs: i64) -> Object {
+        let at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(age_secs);
+        Object {
+            bytes,
+            content_type: "video/mp4".into(),
+            modified: http_date(at),
+        }
+    }
+
     /// A single-part upload's ETag: the MD5 of the bytes.
     pub fn etag(&self) -> String {
         use md5::Digest;
@@ -610,9 +630,19 @@ fn storage(req: &Req, st: &mut State) -> Raw {
         if let Some(code) = st.public_status {
             return Raw::new(code);
         }
+        if let (Some(code), "HEAD") = (st.public_head_status, req.method.as_str()) {
+            return Raw::new(code);
+        }
         let ours = Some(host) == R2_PUBLIC.strip_prefix("https://");
+        let length = st.public_length;
+        let sized = |mut r: Raw| {
+            if let (Some(n), Some(_)) = (length, r.content_length) {
+                r.content_length = Some(n);
+            }
+            r
+        };
         return match (ours, st.objects.get(key), req.method.as_str()) {
-            (true, Some(o), "HEAD") => Raw::object(o, 200),
+            (true, Some(o), "HEAD") => sized(Raw::object(o, 200)),
             (true, Some(o), "GET") if req.header("Range") == Some("bytes=0-0") => {
                 let mut r = Raw::object(o, 206);
                 r.headers
@@ -640,6 +670,11 @@ fn storage(req: &Req, st: &mut State) -> Raw {
         return Raw::xml(404, "r2/error-no-such-bucket.xml");
     }
     match (req.method.as_str(), key) {
+        ("GET", "") if req.q("lifecycle").is_some() => match st.lifecycle_status {
+            Some(404) => Raw::xml(404, "r2/error-no-lifecycle.xml"),
+            Some(code) => Raw::xml(code, "r2/error-access-denied.xml"),
+            None => Raw::xml(200, "r2/lifecycle.xml"),
+        },
         ("GET", "") if req.q("list-type") == Some("2") => {
             let prefix = req.q("prefix").unwrap_or("");
             match st.objects.iter().find(|(k, _)| k.starts_with(prefix)) {
@@ -667,17 +702,23 @@ fn storage(req: &Req, st: &mut State) -> Raw {
             let o = Object {
                 bytes: req.bytes.clone(),
                 content_type: req.header("Content-Type").unwrap_or("").to_string(),
-                modified: jiff::fmt::rfc2822::DateTimePrinter::new()
-                    .timestamp_to_rfc9110_string(&jiff::Timestamp::now())
-                    .unwrap(),
+                modified: http_date(jiff::Timestamp::now()),
             };
+            let etag = st.put_etag.clone().unwrap_or_else(|| o.etag());
             let mut r = Raw::new(200);
-            r.headers.push(("ETag".into(), format!("\"{}\"", o.etag())));
+            r.headers.push(("ETag".into(), format!("\"{etag}\"")));
             st.objects.insert(k.to_string(), o);
             r
         }
         _ => Raw::xml(400, "r2/error-no-such-bucket.xml"),
     }
+}
+
+/// A time as an HTTP date (`Last-Modified`).
+fn http_date(t: jiff::Timestamp) -> String {
+    jiff::fmt::rfc2822::DateTimePrinter::new()
+        .timestamp_to_rfc9110_string(&t)
+        .unwrap()
 }
 
 /// The request's `Authorization` has SigV4's shape for the test token and

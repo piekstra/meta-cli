@@ -381,10 +381,12 @@ struct Plan {
     wait: Duration,
 }
 
-/// Where a Threads video will be put: the bucket, and the key and public
-/// address the file's content gives it.
+/// Where a Threads video will be put: the bucket, the file's checksums as
+/// the checks read it, and the key and public address they give it. The
+/// upload sends only that content.
 struct HostPlan {
     settings: R2Settings,
+    fp: r2::Fingerprint,
     key: String,
     url: String,
 }
@@ -517,9 +519,13 @@ fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
                     .with_remedy(super::hosting::set_r2_hint()));
                 };
                 let (ext, _) = r2::file_type(&a.video);
-                let key = r2::Fingerprint::of_file(&a.video)?.key(ext);
+                let fp = r2::Fingerprint::of_file(&a.video)?;
+                if fp.len != info.bytes {
+                    return Err(bad("changed while meta read it".into()));
+                }
+                let key = fp.key(ext);
                 let url = r2::public_url(&settings, &key);
-                hosting = Some(HostPlan { settings, key, url });
+                hosting = Some(HostPlan { settings, fp, key, url });
             }
         }
         Platform::Facebook => {
@@ -873,12 +879,11 @@ fn host_on_r2(ctx: &Ctx, signed: &Signed, plan: &Plan, h: &HostPlan) -> Result<r
         &h.settings,
         &creds,
     );
-    let bytes = read_video(&plan.video)?;
     let hosted = r2::host_video(
         &bucket,
         |url| signed.hosts.public(url),
         Path::new(&plan.video),
-        bytes,
+        &h.fp,
         |m| ctx.note(m),
     )?;
     ctx.note(format!(

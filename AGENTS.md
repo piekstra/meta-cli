@@ -76,7 +76,9 @@ rupload address, never the `uri` Meta answers; Threads counts its 500
 characters in UTF-8 bytes; Instagram and Threads have no scheduling. For R2:
 r2.dev is rate-limited; a bucket outside the default jurisdiction has
 another endpoint; meta never deletes an object, the bucket's lifecycle rule
-does, so an object over 12 hours old is sent again rather than reused.
+does, so an object over 12 hours old is sent again rather than reused, as
+is one whose ETag is not the file's MD5. `hosting status --check` reads the
+lifecycle rules and warns when none covers `threads/`.
 
 ## Shipping
 
