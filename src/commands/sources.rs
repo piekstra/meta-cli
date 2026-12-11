@@ -4,7 +4,7 @@
 //! under the family's refresh lock when it is due.
 
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_core::transport::HttpRequest;
+use pk_cli_core::transport::{HttpRequest, HttpResponse};
 use pk_cli_core::{block_on, CliError, Reason};
 use pk_cli_http::BlockingTransport;
 
@@ -168,14 +168,7 @@ impl Signed {
                     .user_agent(BIN, env!("CARGO_PKG_VERSION"));
                 let resp = block_on(pk_cli_core::transport::Transport::send(&self.transport, req))?;
                 if !resp.is_success() {
-                    let e = graph::api_error(Which::Threads, &resp);
-                    return Err(if e.is_auth() || resp.status == 400 {
-                        CliError::Auth(format!("Threads did not renew the sign-in: {}", e.message()))
-                            .because(Reason::CredentialRefused)
-                            .with_remedy(format!("`{BIN} auth login --only threads`"))
-                    } else {
-                        e
-                    });
+                    return Err(not_renewed(&resp));
                 }
                 let answer = pk_cli_auth::oauth::TokenResponse::parse(&resp.body)?;
                 let t = now();
@@ -188,6 +181,18 @@ impl Signed {
             },
         )
     }
+}
+
+/// Why Threads did not renew a token: one it refuses needs a new sign-in,
+/// which does nothing for a blocked account.
+fn not_renewed(resp: &HttpResponse) -> CliError {
+    let e = graph::api_error(Which::Threads, resp);
+    if graph::is_blocked(&e) || !(e.is_auth() || resp.status == 400) {
+        return e;
+    }
+    CliError::Auth(format!("Threads did not renew the sign-in: {}", e.message()))
+        .because(Reason::CredentialRefused)
+        .with_remedy(format!("`{BIN} auth login --only threads`"))
 }
 
 /// Whether a Threads token should be renewed now: a day old at least, and
@@ -213,6 +218,18 @@ mod tests {
             scopes: vec![],
             obtained_at: obtained,
         }
+    }
+
+    #[test]
+    fn a_renewal_refused_by_a_block_asks_for_no_sign_in() {
+        let said = |body: &str| not_renewed(&HttpResponse::new(400, body));
+        let blocked = said(include_str!("../../tests/fixtures/threads/error-access-blocked.json"));
+        assert!(graph::is_blocked(&blocked), "{blocked}");
+        assert!(!blocked.to_string().contains("auth login"), "{blocked}");
+        let expired = said(include_str!("../../tests/fixtures/graph/error-expired-token.json"));
+        assert_eq!(expired.reason(), Some(Reason::CredentialRefused));
+        assert!(expired.to_string().contains("auth login --only threads"), "{expired}");
+        assert_eq!(not_renewed(&HttpResponse::new(503, "")).exit_code(), 5);
     }
 
     #[test]

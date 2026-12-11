@@ -28,7 +28,7 @@ use super::{check_id, to_json, Ctx};
 use crate::cli::{CreateArgs, FacebookKind, GetArgs, ListArgs, PostsCmd, PublishArgs};
 use crate::config::R2Settings;
 use crate::dto::{one_line, Post, PostCreate};
-use crate::graph::{Api, Which, REFUSED};
+use crate::graph::{self, Api, Which, REFUSED};
 use crate::mp4::{self, VideoInfo};
 use crate::platform::Platform;
 use crate::{facebook, instagram, r2, sigv4, store, threads, time, upload, BIN};
@@ -135,7 +135,7 @@ fn list(ctx: &Ctx, a: &ListArgs) -> Result<(), CliError> {
                 }
             }
             // One platform asked for: its failure is the answer.
-            Err(e) if platforms.len() == 1 => return Err(e),
+            Err(e) if platforms.len() == 1 || graph::is_blocked(&e) => return Err(e),
             Err(e) => warnings.push(("platform-failed".into(), format!("{}: {}", p.title(), e.message()))),
         }
     }
@@ -213,9 +213,9 @@ pub fn list_instagram(signed: &Signed, a: &ListArgs, range: &[(&str, String)]) -
     let mut missing = 0;
     if !a.no_insights {
         for p in posts.iter_mut().filter(|p| is_video(p)) {
-            match ig_insights(&api, &p.id) {
-                Ok(v) => instagram::add_insights(p, &v),
-                Err(_) => missing += 1,
+            match graph::unless_blocked(ig_insights(&api, &p.id))? {
+                Some(v) => instagram::add_insights(p, &v),
+                None => missing += 1,
             }
         }
     }
@@ -248,9 +248,9 @@ pub fn list_facebook(signed: &Signed, a: &ListArgs, range: &[(&str, String)]) ->
         let Some(mut p) = facebook::post(m) else { continue };
         if !a.no_insights {
             if let Some(video) = facebook::video_id(m) {
-                match api.get(&format!("/{video}/video_insights"), &[]) {
-                    Ok(v) => p.counts.views = facebook::views(&v),
-                    Err(_) => missing += 1,
+                match graph::unless_blocked(api.get(&format!("/{video}/video_insights"), &[]))? {
+                    Some(v) => p.counts.views = facebook::views(&v),
+                    None => missing += 1,
                 }
             }
         }
@@ -272,12 +272,13 @@ pub fn list_threads(signed: &Signed, a: &ListArgs, range: &[(&str, String)]) -> 
     let mut missing = 0;
     if !a.no_insights {
         for p in posts.iter_mut() {
-            match api.get(
+            let read = api.get(
                 &format!("/{}/insights", p.id),
                 &[("metric", threads::METRICS.to_string())],
-            ) {
-                Ok(v) => threads::add_insights(p, &v),
-                Err(_) => missing += 1,
+            );
+            match graph::unless_blocked(read)? {
+                Some(v) => threads::add_insights(p, &v),
+                None => missing += 1,
             }
         }
     }
@@ -317,7 +318,7 @@ pub fn read_post(signed: &Signed, platform: Platform, id: &str, insights: bool) 
             let m = api.get(&format!("/{id}"), &[("fields", instagram::MEDIA_FIELDS.to_string())])?;
             let mut p = instagram::post(&m).ok_or_else(changed)?;
             if insights && is_video(&p) {
-                if let Ok(v) = ig_insights(&api, id) {
+                if let Some(v) = graph::unless_blocked(ig_insights(&api, id))? {
                     instagram::add_insights(&mut p, &v);
                 }
             }
@@ -344,7 +345,7 @@ pub fn read_post(signed: &Signed, platform: Platform, id: &str, insights: bool) 
                 facebook::video_id(&m)
             };
             if let (true, Some(v)) = (insights, video_id) {
-                if let Ok(i) = api.get(&format!("/{v}/video_insights"), &[]) {
+                if let Some(i) = graph::unless_blocked(api.get(&format!("/{v}/video_insights"), &[]))? {
                     p.counts.views = facebook::views(&i);
                 }
             }
@@ -355,7 +356,8 @@ pub fn read_post(signed: &Signed, platform: Platform, id: &str, insights: bool) 
             let m = api.get(&format!("/{id}"), &[("fields", threads::POST_FIELDS.to_string())])?;
             let mut p = threads::post(&m).ok_or_else(changed)?;
             if insights {
-                if let Ok(v) = api.get(&format!("/{id}/insights"), &[("metric", threads::METRICS.to_string())]) {
+                let read = api.get(&format!("/{id}/insights"), &[("metric", threads::METRICS.to_string())]);
+                if let Some(v) = graph::unless_blocked(read)? {
                     threads::add_insights(&mut p, &v);
                 }
             }
@@ -1023,16 +1025,23 @@ fn facebook_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, Cli
         id_of(&r, "id", "Facebook's video")?
     };
     ctx.note("Facebook is processing the video.");
-    let status = match wait_video(&api, &video_id, plan.wait)? {
-        true if plan.publish_at.is_some() => "scheduled",
-        true => "published",
-        false => "processing",
+    let (status, unread) = match wait_video(&api, &video_id, plan.wait) {
+        Ok(true) if plan.publish_at.is_some() => ("scheduled", None),
+        Ok(true) => ("published", None),
+        Ok(false) => ("processing", None),
+        // Facebook has the post by now. Exit 3 says nothing was posted, and a
+        // caller that took it so would send the post a second time.
+        Err(e) if e.is_auth() => ("processing", Some(e)),
+        Err(e) => return Err(e),
     };
     let mut v = base(plan, status, false);
     v.insert("id".into(), video_id.clone().into());
     v.insert("video_id".into(), video_id.clone().into());
     v.insert("kind".into(), plan.kind().into());
-    read_back(signed, Platform::Facebook, &mut v);
+    match unread {
+        None => read_back(signed, Platform::Facebook, &mut v),
+        Some(e) => not_read_back(&mut v, &e),
+    }
     if v.get("url").is_none() && reel {
         v.insert("url".into(), format!("https://www.facebook.com/reel/{video_id}").into());
     }
@@ -1079,6 +1088,7 @@ fn upload_session(signed: &Signed, plan: &Plan, user_token: &str) -> Result<Stri
     let answer = upload::send_file(&signed.transport, &url, user_token, read_video(&plan.video)?)?;
     match answer.body["h"].as_str() {
         Some(h) if answer.ok() => Ok(h.to_string()),
+        _ if graph::says_blocked(&answer.body) => Err(graph::access_blocked(&answer.reason())),
         _ => Err(CliError::Upstream(answer.reason()).because(REFUSED)),
     }
 }
@@ -1090,6 +1100,8 @@ fn read_video(path: &str) -> Result<Vec<u8>, CliError> {
 fn check_upload(answer: upload::Answer) -> Result<(), CliError> {
     if answer.ok() {
         Ok(())
+    } else if graph::says_blocked(&answer.body) {
+        Err(graph::access_blocked(&answer.reason()))
     } else if answer.status == 401 || answer.status == 403 {
         Err(CliError::Auth(answer.reason()).with_remedy(format!("`{BIN} auth status --check`")))
     } else {
@@ -1222,14 +1234,16 @@ fn read_back(signed: &Signed, p: Platform, v: &mut Map<String, Value>) {
             }
             v.insert("verified".into(), true.into());
         }
-        Err(e) => {
-            v.insert("verified".into(), false.into());
-            v.insert(
-                "warning".into(),
-                format!("posted, but reading it back failed: {}", e.message()).into(),
-            );
-        }
+        Err(e) => not_read_back(v, &e),
     }
+}
+
+fn not_read_back(v: &mut Map<String, Value>, e: &CliError) {
+    v.insert("verified".into(), false.into());
+    v.insert(
+        "warning".into(),
+        format!("posted, but reading it back failed: {}", e.message()).into(),
+    );
 }
 
 /// Facebook gives a video's address as a path on www.facebook.com.

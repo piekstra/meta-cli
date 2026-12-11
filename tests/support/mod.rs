@@ -134,6 +134,11 @@ pub struct State {
     pub next_id: u64,
     /// Every Graph read answers code 190.
     pub expired: bool,
+    /// The Graph read whose path ends so answers code 190.
+    pub expired_at: Option<String>,
+    /// A request whose path contains one of these is answered as Meta
+    /// answers a blocked account.
+    pub blocked_at: Vec<String>,
     /// Threads fails to fetch the video.
     pub threads_fetch_fails: bool,
     /// The address Threads was last given for a video.
@@ -326,8 +331,13 @@ fn not_found() -> (u16, Value) {
 
 fn route(req: &Req, st: &mut State) -> (u16, Value) {
     let p = req.path.as_str();
+    if st.blocked_at.iter().any(|at| p.contains(at)) {
+        let api = if p.starts_with("/threads") { "threads" } else { "graph" };
+        return (400, fixture(&format!("{api}/error-access-blocked.json")));
+    }
     if let Some(rest) = p.strip_prefix("/graph/v27.0") {
-        if st.expired && !rest.starts_with("/oauth") {
+        let expired = st.expired && !rest.starts_with("/oauth");
+        if expired || st.expired_at.as_deref().is_some_and(|at| rest.ends_with(at)) {
             return (400, fixture("graph/error-expired-token.json"));
         }
         return graph(req, st, rest);

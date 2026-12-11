@@ -62,7 +62,8 @@ the test token)
 and a bucket's public address (`/public/<host>/…`). `META_TEST_POLL_MS` (also
 hermetic-only) shortens the processing polls and R2's retries.
 `tests/e2e.rs` signs in through the real loopback listener by answering the
-redirect itself; `tests/hosting.rs` posts Threads videos through R2. Each test gets
+redirect itself; `tests/hosting.rs` posts Threads videos through R2; `tests/blocked.rs` has
+Meta block the account at each step of a command. Each test gets
 its own config directory, named with an atomic counter. Fixtures are
 invented (`tests/fixtures/README.md`); `tests/no_personal_data.rs` enforces
 it.
@@ -70,8 +71,10 @@ it.
 ## Meta
 
 Read `docs/api.md` before changing a request. The traps that cost time: an
-error can arrive inside HTTP 200; the token endpoints answer three different
-error shapes; Threads takes no `localhost` redirect, so both sign-ins come
+error can arrive inside HTTP 200; a block of the whole account comes with a
+missing permission's code, so a failure a command would carry on past goes
+through `graph::is_blocked` or `graph::unless_blocked` first; the token
+endpoints answer three different error shapes; Threads takes no `localhost` redirect, so both sign-ins come
 back through `docs/callback.html`; Instagram's upload goes to our own
 rupload address, never the `uri` Meta answers; Threads counts its 500
 characters in UTF-8 bytes; Instagram and Threads have no scheduling. For R2:

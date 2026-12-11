@@ -238,10 +238,17 @@ TikTok and YouTube CLIs: `post-list/v1`, `post/v1`, `post-create/v1`,
 |---|---|
 | 0 | done |
 | 2 | bad input: a flag, an id, a video or caption a platform would refuse |
-| 3 | sign-in missing, expired or lacking a permission; the R2 token missing or refused |
+| 3 | sign-in missing, expired or lacking a permission; the R2 token missing or refused; API access blocked by Meta |
 | 4 | no such post or comment |
 | 5 | Meta or R2 refused or failed: a rate limit, a video it could not process, an address that does not serve the video |
 | 6 | a write needs `--force` (no terminal to ask on) |
+
+Meta sometimes blocks API access until the account's owner confirms
+something. Every command that calls Meta is then exit 3 with
+`reason: access_blocked`, and makes no further call to any platform. Open
+Facebook and [Meta's app dashboard](https://developers.facebook.com/apps),
+and confirm what they ask for; signing in again does not lift it. Then
+`meta auth status --check` says whether access is back.
 
 ## Other commands
 

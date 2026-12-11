@@ -30,7 +30,7 @@ use super::{Ctx, Hosts};
 use crate::app::{self, FACEBOOK_SCOPES, THREADS_SCOPES};
 use crate::cli::{AuthCmd, LoginArgs, LogoutArgs, Service, SetAppArgs, StatusArgs};
 use crate::config::Config;
-use crate::graph::{Api, Which};
+use crate::graph::{self, Api, Which};
 use crate::store::{self, FacebookSession, Store, ThreadsSession};
 use crate::{now, time, BIN};
 
@@ -112,9 +112,12 @@ fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
             }
             Err(e) => {
                 if i > 0 {
-                    ctx.note(format!(
-                        "The Facebook sign-in is stored; Threads failed. `{BIN} auth login --only threads` tries it again."
-                    ));
+                    let again = if graph::is_blocked(&e) {
+                        String::new()
+                    } else {
+                        format!(" `{BIN} auth login --only threads` tries it again.")
+                    };
+                    ctx.note(format!("The Facebook sign-in is stored; Threads failed.{again}"));
                 }
                 return Err(e);
             }
@@ -485,6 +488,9 @@ fn token_refused(resp: &HttpResponse, v: &Value, who: &str) -> CliError {
         .filter(|c| !c.is_control())
         .take(300)
         .collect();
+    if graph::says_blocked(v) {
+        return graph::access_blocked(&format!("{who} refused the sign-in ({}): {msg}", resp.status));
+    }
     if resp.status >= 500 || resp.status == 429 {
         return CliError::Upstream(format!("{who} answered {} to the sign-in: {msg}", resp.status));
     }
@@ -532,6 +538,12 @@ fn status(ctx: &Ctx, a: &StatusArgs) -> Result<(), CliError> {
                     valid = false;
                     p["valid"] = false.into();
                     p["error"] = e.to_json()["error"].clone();
+                    if graph::is_blocked(&e) {
+                        // The one answer that matters now, over any before it.
+                        code = e.exit_code();
+                        first_error = Some(p["error"].clone());
+                        break;
+                    }
                     if code == 0 {
                         code = e.exit_code();
                         first_error = Some(p["error"].clone());
@@ -576,6 +588,7 @@ fn status(ctx: &Ctx, a: &StatusArgs) -> Result<(), CliError> {
                 (false, _) => "not signed in".to_string(),
                 (true, Some(false)) => format!("not usable: {}", p["error"]["message"].as_str().unwrap_or("-")),
                 (true, Some(true)) => format!("signed in, checked ({})", p["account"].as_str().unwrap_or("-")),
+                (true, None) if v.get("session_valid").is_some() => "signed in, not checked".to_string(),
                 (true, None) => format!("signed in ({})", p["account"].as_str().unwrap_or("-")),
             };
             println!("{name:<10} {state}");

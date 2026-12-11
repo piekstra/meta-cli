@@ -18,7 +18,7 @@ use super::{check_id, to_json, Ctx};
 use crate::cli::{CommentsCmd, CommentsListArgs, ListArgs, ReplyArgs, UnansweredArgs};
 use crate::dto::{self, one_line, Comment, CommentReply, FailedPost, Unanswered, Waiting};
 use crate::platform::Platform;
-use crate::{facebook, instagram, threads, BIN};
+use crate::{facebook, graph, instagram, threads, BIN};
 
 /// The most comments read from one post (Meta's pages of 25 to 100).
 const MAX_COMMENTS: usize = 1000;
@@ -151,7 +151,7 @@ fn unanswered(ctx: &Ctx, a: &UnansweredArgs) -> Result<(), CliError> {
         };
         let Listed { posts, more, .. } = match listed {
             Ok(l) => l,
-            Err(e) if platforms.len() == 1 => return Err(e),
+            Err(e) if platforms.len() == 1 || graph::is_blocked(&e) => return Err(e),
             Err(e) => {
                 failed_platforms.push(json!({"platform": p.name(), "error": e.message()}));
                 continue;
@@ -173,6 +173,7 @@ fn unanswered(ctx: &Ctx, a: &UnansweredArgs) -> Result<(), CliError> {
                     }
                     waiting.extend(dto::unanswered(post, &t.comments));
                 }
+                Err(e) if graph::is_blocked(&e) => return Err(e),
                 Err(e) => {
                     doc.failed_posts.push(FailedPost {
                         post_id: post.id.clone(),
