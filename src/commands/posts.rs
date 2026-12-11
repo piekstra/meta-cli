@@ -1240,10 +1240,21 @@ fn read_back(signed: &Signed, p: Platform, v: &mut Map<String, Value>) {
 
 fn not_read_back(v: &mut Map<String, Value>, e: &CliError) {
     v.insert("verified".into(), false.into());
+    warn_unread(v, "posted, but reading it back failed", e);
+}
+
+/// `warning` and `warning_reason` on a write that went out and was not read
+/// back. Only a sign-in's remedy goes with it: any other's "try again" would
+/// read as sending it again.
+pub fn warn_unread(v: &mut Map<String, Value>, what: &str, e: &CliError) {
+    let remedy = e.remedy().filter(|_| e.is_auth()).map(|r| format!("; {r}"));
     v.insert(
         "warning".into(),
-        format!("posted, but reading it back failed: {}", e.message()).into(),
+        format!("{what}: {}{}", e.message(), remedy.unwrap_or_default()).into(),
     );
+    if let Some(reason) = e.reason() {
+        v.insert("warning_reason".into(), reason.slug().into());
+    }
 }
 
 /// Facebook gives a video's address as a path on www.facebook.com.
@@ -1321,6 +1332,19 @@ mod tests {
         assert!(doc.dry_run && doc.id.is_none());
         let keys: Vec<&str> = doc.extra.keys().map(String::as_str).collect();
         assert_eq!(keys, ["kind", "width", "height", "seconds", "would"]);
+    }
+
+    #[test]
+    fn a_post_that_is_out_is_never_told_to_try_again() {
+        let warned = |e: CliError| {
+            let mut v = Map::new();
+            warn_unread(&mut v, "posted", &e);
+            v["warning"].as_str().unwrap().to_string()
+        };
+        let limited = CliError::Upstream("a limit".into()).with_remedy("wait and try again");
+        assert_eq!(warned(limited), "posted: a limit");
+        let refused = CliError::Auth("expired".into()).with_remedy("sign in");
+        assert_eq!(warned(refused), "posted: expired; sign in");
     }
 
     #[test]

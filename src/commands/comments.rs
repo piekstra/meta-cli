@@ -352,10 +352,7 @@ fn reply(ctx: &Ctx, a: &ReplyArgs) -> Result<(), CliError> {
         }
         Err(e) => {
             doc.extra.insert("verified".into(), false.into());
-            doc.extra.insert(
-                "warning".into(),
-                format!("sent, but reading the thread back failed: {}", e.message()).into(),
-            );
+            posts::warn_unread(&mut doc.extra, "sent, but reading the thread back failed", &e);
         }
     }
     emit_reply(ctx, &doc)

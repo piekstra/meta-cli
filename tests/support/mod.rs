@@ -139,6 +139,8 @@ pub struct State {
     /// A request whose path contains one of these is answered as Meta
     /// answers a blocked account.
     pub blocked_at: Vec<String>,
+    /// The same for every request after the first whose path contains this.
+    pub blocked_after: Option<String>,
     /// Threads fails to fetch the video.
     pub threads_fetch_fails: bool,
     /// The address Threads was last given for a video.
@@ -331,7 +333,12 @@ fn not_found() -> (u16, Value) {
 
 fn route(req: &Req, st: &mut State) -> (u16, Value) {
     let p = req.path.as_str();
-    if st.blocked_at.iter().any(|at| p.contains(at)) {
+    let before = &st.requests[..st.requests.len() - 1];
+    let now_blocked = st
+        .blocked_after
+        .as_ref()
+        .is_some_and(|after| before.iter().any(|r| r.path.contains(after)));
+    if now_blocked || st.blocked_at.iter().any(|at| p.contains(at)) {
         let api = if p.starts_with("/threads") { "threads" } else { "graph" };
         return (400, fixture(&format!("{api}/error-access-blocked.json")));
     }

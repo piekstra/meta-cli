@@ -41,13 +41,12 @@ until its owner confirms something on Facebook. Every call then answers
 HTTP 400 with code 200, the code a missing permission has: "API access
 blocked." with subcode 5258005 on Instagram and Threads, and "Cannot call API
 for app … on behalf of user …" on Facebook. Meta's error guide lists neither.
-`graph::says_blocked`
-tells a block by the subcode or the words. Code 190 with subcode 459 (the
-user is checkpointed) or 464 (the user is unconfirmed), which Meta documents
-as "log in at facebook.com to correct an issue", counts as one too. A new
-sign-in lifts none of them, so the error never asks for one, and a block ends
-the command: nothing retries it, and a read of several platforms or posts
-makes no further call.
+`graph::says_blocked` tells a block by the subcode or the words. Code 190
+with subcode 459 (the user is checkpointed) or 464 (the user is
+unconfirmed), for which the guide says to log in at facebook.com "to correct
+an issue", counts as one too. A new sign-in lifts none of them, so the error
+never asks for one, and a block ends the command: nothing retries it, and a
+read of several platforms or posts makes no further call.
 
 An answer of HTTP 500, 502, 503 or 504 is tried up to three times in all,
 and a 429 or a rate-limit code only when Meta marks it `is_transient` or

@@ -188,12 +188,41 @@ fn a_post_that_is_out_is_not_an_error() {
         assert_eq!(v["status"], status, "{v}");
         assert!(v["id"].is_string(), "{v}");
         assert_eq!(v["verified"], false, "{v}");
+        let warning = v["warning"].as_str().unwrap();
         assert!(
-            v["warning"].as_str().unwrap().contains("Meta has blocked API access"),
+            warning.contains("Meta has blocked API access") && warning.contains("do not retry"),
             "{v}"
         );
+        assert_eq!(v["warning_reason"], "access_blocked", "{v}");
         assert_ended_there(&env, platform, at);
     }
+}
+
+#[test]
+fn a_reply_that_is_out_is_not_an_error() {
+    let env = Env::signed_in();
+    env.server.set(|s| {
+        s.blocked_after = Some("/threads_publish".into());
+        s.requests.clear();
+    });
+    let (code, v) = env.json(&[
+        "comments",
+        "reply",
+        "18000000000000001",
+        "18100000000000003",
+        "Thank you!",
+        "-p",
+        "threads",
+        "--force",
+    ]);
+    assert_eq!(code, 0, "{v}");
+    assert!(v["reply_id"].is_string(), "{v}");
+    assert_eq!(v["verified"], false, "{v}");
+    assert_eq!(v["warning_reason"], "access_blocked", "{v}");
+    assert!(v["warning"].as_str().unwrap().contains("do not retry"), "{v}");
+    let paths = paths(&env);
+    let sent = paths.iter().position(|p| p.contains("/threads_publish")).unwrap();
+    assert_eq!(paths.len(), sent + 2, "one read after the reply: {paths:?}");
 }
 
 #[test]
@@ -204,5 +233,7 @@ fn a_sign_in_refused_after_facebook_took_the_post_is_not_an_error() {
     let (code, v) = env.json(&create(clip.to_str().unwrap(), "fb"));
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["status"], "processing", "{v}");
-    assert!(v["warning"].as_str().unwrap().contains("code 190"), "{v}");
+    let warning = v["warning"].as_str().unwrap();
+    assert!(warning.contains("code 190") && warning.contains("auth login"), "{v}");
+    assert_eq!(v["warning_reason"], "credential_refused", "{v}");
 }
