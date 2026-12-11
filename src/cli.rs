@@ -392,8 +392,8 @@ pub struct SetR2Args {
 pub struct HostingStatusArgs {
     /// Also list the bucket with the stored token, read its lifecycle rules
     /// (a warning when none deletes `threads/`), and check that R2 takes a
-    /// signed link, or with --public-url set that a video is served at the
-    /// public address: requests to R2, which read the Keychain.
+    /// signed link, or when the bucket has a public address, that a video is
+    /// served there: requests to R2, which read the Keychain.
     #[arg(long)]
     pub check: bool,
 }

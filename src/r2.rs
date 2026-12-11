@@ -753,6 +753,32 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_fails_does_not_quote_its_signed_link() {
+        let settings = R2Settings {
+            account_id: "abcdefabcdefabcdabcdefabcdefabcd".into(),
+            bucket: "example-threads-videos".into(),
+            public_url: None,
+        };
+        let creds = R2Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+        };
+        // A port nothing listens on: bound, then let go.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let transport = pk_cli_http::BlockingTransport::new().unwrap();
+        let bucket = Bucket::new(&transport, format!("http://127.0.0.1:{port}"), &settings, &creds);
+        let link = bucket.link("threads/x.mp4");
+        assert!(link.expose().contains("X-Amz-Signature="));
+        let e = bucket.check_link(&link, "threads/x.mp4", Some(1)).unwrap_err();
+        assert_eq!(e.exit_code(), 5);
+        let said = format!("{e:?} {}", e.to_json());
+        assert!(!said.contains("X-Amz") && !said.contains("threads/x.mp4"), "{said}");
+    }
+
+    #[test]
     fn a_lifecycle_rule_covers_the_prefix_or_not() {
         let rule = |prefix: &str, status: &str, days: u64| {
             format!(
