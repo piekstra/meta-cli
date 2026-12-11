@@ -9,11 +9,13 @@
 | The Threads app's secret | the vault entry `threads-app-secret` |
 | The Facebook sign-in: the long-lived user token, the Page's token, the Instagram account | the vault entry `facebook-session` |
 | The Threads sign-in | the vault entry `threads-session` |
+| The R2 account id and bucket, for Threads videos | `~/.config/meta/config.json` |
+| The R2 API token: its access key id and secret | the vault entry `r2-credentials` |
 | The vault's key | the Keychain, service `piekstra.meta`, account `vault-key` |
 
 The vault is encrypted owner-only files under `~/.config/meta/vault/`
 (cli-common's `pk_cli_auth::vault`). Nothing secret goes on argv, into the
-environment or into a log; the app secrets are read from standard input. No
+environment or into a log; the app secrets and the R2 token's are read from standard input. No
 app secret is in this repository: each install uses its owner's app.
 
 ## Tokens on the wire
@@ -26,6 +28,15 @@ graph.threads.com over https. A list's next page is read with its cursor on
 meta's own path, never by following the address Meta sends. `meta api`
 takes a path on the API's versioned root, so its token reaches no other
 host.
+
+## Signed links
+
+Threads fetches a video from an address, so meta gives it a signed link into
+the owner's private R2 bucket. The link reads that one video, by GET, for an
+hour, and whoever holds it can use it. It carries the R2 token's access key
+id and never its secret. meta sends it to Threads and to R2 only: no output,
+note or error shows it, and text Meta answers with loses any signed link
+before meta prints it (`sigv4::redact`).
 
 ## The sign-in redirect
 

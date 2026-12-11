@@ -76,12 +76,16 @@ address and permission list.
 
 ### Video hosting for Threads
 
-Threads fetches each video from a public https address while the post is
-being published; Instagram and Facebook take the local file. meta puts each
-Threads video in a public Cloudflare R2 bucket and gives Threads its address.
-A lifecycle rule on the bucket deletes each video a day later. These steps
-are for Threads posts without `--video-url`; the other platforms need none
-of them.
+Threads fetches each video from an https address while the post is being
+published; Instagram and Facebook take the local file. meta puts each Threads
+video in a private Cloudflare R2 bucket and gives Threads a signed link: an
+address that reads that one video for an hour and nothing else. A lifecycle
+rule on the bucket deletes each video a day later. These steps are for Threads
+posts without `--video-url`; the other platforms need none of them.
+
+R2 has no spending limit, so the bucket stays private. R2 charges for every
+read of a public address past its free allowance, whoever makes it, and
+charges nothing for a request it refuses.
 
 13. **Cloudflare R2**: create a Cloudflare account at
     https://dash.cloudflare.com/sign-up. In the dashboard, go to Storage &
@@ -90,38 +94,41 @@ of them.
 14. **A bucket**: R2 > Create bucket. Give it a name such as
     `example-threads-videos` and leave the location at Automatic. meta uses
     R2's default endpoint, which does not reach a bucket in the EU or FedRAMP
-    jurisdiction.
-15. **Public access**: the bucket > Settings > Public Development URL >
-    Enable, then type `allow`. Copy the address it shows,
-    `https://pub-<hash>.r2.dev`. Cloudflare rate-limits r2.dev and calls it
-    a development address. A custom domain (Settings > Custom Domains > Add)
-    avoids the limit; its address then takes the r2.dev one's place.
-16. **Delete after a day**: the bucket > Settings > Object Lifecycle Rules >
+    jurisdiction. Keep it private, as a new bucket is: in its Settings, the
+    Public Development URL disabled and no custom domain.
+15. **Delete after a day**: the bucket > Settings > Object Lifecycle Rules >
     Add rule. Apply it to every object (or to the prefix `threads/`) and
     delete objects 1 day after upload. meta never deletes an object; this
     rule does.
-17. **An API token**: R2 > Overview > Account Details > API Tokens > Manage >
+16. **An API token**: R2 > Overview > Account Details > API Tokens > Manage >
     Create Account API token. Choose the permission Object Read & Write and
     limit it to the bucket. Copy the Access Key ID and the Secret Access Key,
     which Cloudflare shows once, and the Account ID from R2's Overview.
+17. **A budget alert**: Manage account > Billing > Billable usage > Create
+    budget alert, with a threshold of 1 USD and your email. It warns you;
+    nothing stops at it.
 18. **Give meta the bucket**: the secret goes on standard input, never as an
     argument.
 
     ```sh
     op read op://Private/R2/secret-access-key | meta hosting set-r2 \
-      --account-id <ACCOUNT_ID> --bucket <BUCKET> \
-      --public-url https://pub-<hash>.r2.dev --access-key-id <ACCESS_KEY_ID> --stdin
-    meta hosting status --check    # lists the bucket and reads its lifecycle rule
+      --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> --stdin
+    meta hosting status --check    # the token, the lifecycle rule and a signed link
     ```
 
-    The account id, the bucket and its address go in the config; the
-    token's key id and secret go in the Keychain vault. `meta hosting status`
-    reads only the config. `--check` lists the bucket with the token, reads
-    its lifecycle rules and warns when none deletes the videos or the token
-    may not read them; then check step 16 in the dashboard.
-    `meta hosting set-r2` takes any part again alone,
-    such as a new `--public-url` or a new token. `meta hosting unset` removes
-    both.
+    The account id and the bucket go in the config; the token's key id and
+    secret go in the Keychain vault. `meta hosting status` reads only the
+    config. `--check` lists the bucket with the token, checks that R2 takes a
+    signed link, reads the lifecycle rules, and warns when none deletes the
+    videos or the token may not read them; then check step 15 in the
+    dashboard. The token cannot read whether the bucket is public: step 14
+    says where that shows. `meta hosting set-r2` takes any part again alone,
+    such as a new token. `meta hosting unset` removes both.
+
+A bucket can have a public address instead, its r2.dev address or a custom
+domain: `meta hosting set-r2 --public-url https://pub-<hash>.r2.dev` gives
+Threads each video's public address, and `--no-public-url` goes back to
+signed links.
 
 ### How the sign-in comes back
 
@@ -164,13 +171,16 @@ the object after the file's content, `threads/<16 hex digits of its
 SHA-256>.mp4`. It asks R2 for that object first and sends the file only when
 the bucket lacks it, holds one whose size or MD5 differs, or holds one more
 than 12 hours old, which the lifecycle rule may delete during the post. It
-sends only the file it checked: one changed since is exit 2. Then it reads the
-public address, and only when that serves the file does it ask Threads for
-the post. An address that does not serve it is exit 5 with
-`reason: not_public`, before anything reaches Threads; the bucket's public
-access is likely off. `hosted` in the output says which object Threads
-fetched and whether this run sent it. A dry run reads no Keychain item and
-sends nothing: it shows the key and address it would use. With
+sends only the file it checked: one changed since is exit 2, and so is one
+over 100 MB, so that no file can use up R2's free 10 GB. Then it reads one
+byte by the signed link, and only when R2 serves the file does it ask Threads
+for the post. A link R2 refuses is exit 3, and one that serves another length
+is exit 5 with `reason: not_served`; with a public address, one that does not
+serve the file is exit 5 with `reason: not_public`. Nothing has reached
+Threads by then. A signed link works for whoever holds it, so meta never
+shows it, in an error either: `hosted` in the output names the object, says
+`access: signed` and whether this run sent the file. A dry run reads no
+Keychain item and sends nothing: it shows the key it would use. With
 `--video-url`, meta uses that address and leaves R2 alone. With neither
 `--video-url` nor R2 set, a Threads post is exit 2, naming `meta hosting
 set-r2`.
@@ -179,7 +189,7 @@ What each platform offers, and what must be scheduled on our side:
 
 | | Instagram | Facebook Page | Threads |
 |---|---|---|---|
-| Video source | the local file (resumable upload) or `--video-url` | the local file or `--video-url` | an address Threads fetches: the local file put in the R2 bucket, or `--video-url` |
+| Video source | the local file (resumable upload) or `--video-url` | the local file or `--video-url` | an address Threads fetches: the local file put in the R2 bucket (up to 100 MB), or `--video-url` |
 | Shape | Reel, 3 s to 15 min, moov atom first | Reel when 9:16 and 3–90 s, else a Page video | up to 5 min |
 | Caption | 2,200 characters, 30 hashtags, 20 mentions | no practical limit | 500 bytes of UTF-8 |
 | Scheduling | **none in the API**: run `posts create` at the time | **native**: `--publish-at`, a Reel 10 min to 29 days ahead, a Page video up to 6 months | **none in the API**: run `posts create` at the time |
@@ -230,7 +240,7 @@ TikTok and YouTube CLIs: `post-list/v1`, `post/v1`, `post-create/v1`,
 | 2 | bad input: a flag, an id, a video or caption a platform would refuse |
 | 3 | sign-in missing, expired or lacking a permission; the R2 token missing or refused |
 | 4 | no such post or comment |
-| 5 | Meta or R2 refused or failed: a rate limit, a video it could not process, a public address that does not serve the video |
+| 5 | Meta or R2 refused or failed: a rate limit, a video it could not process, an address that does not serve the video |
 | 6 | a write needs `--force` (no terminal to ask on) |
 
 ## Other commands

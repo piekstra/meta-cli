@@ -82,8 +82,10 @@ scheduled_at, caption, video}` with the extras `kind`, `container_id`,
 `warning`, fields without a value left out. `dry_run` is `true` exactly
 when `status` is `dry_run`. `verified` is whether the post was read back
 after publishing; `warning` says why not. `video_url` is the address the
-platform fetched the video from: `--video-url`, or for a Threads post
-through R2 the object's public address.
+platform fetched the video from: `--video-url`, or the object's public
+address for a Threads post through an R2 bucket that has one. A Threads post
+from a private bucket has none: its signed link is a credential, and no
+document carries it.
 
 `hosted` is present on a Threads post without `--video-url`, which goes
 through the R2 bucket (`hosting set-r2`):
@@ -92,7 +94,8 @@ through the R2 bucket (`hosting set-r2`):
 |---|---|
 | `provider` | `r2` |
 | `key` | the object's key, `threads/<16 hex digits of the file's SHA-256>.mp4` (`.mov` for a QuickTime file) |
-| `url` | its public address, the one Threads was given |
+| `access` | `signed`: Threads was given a signed link to it; `public`: its public address |
+| `url` | its public address, when `access` is `public` |
 | `uploaded` | `true` when this run sent the file, `false` when the bucket held it already; absent on a dry run, which sends nothing |
 
 `status` is one of:
@@ -124,15 +127,19 @@ to fill `valid`.
 ## Video hosting documents
 
 `hosting-status/v1` is `{schema, configured, provider, account_id, bucket,
-public_url, endpoint, key_prefix, credentials_stored}`, the bucket's fields
-present only when one is set. `configured` is whether the bucket is set and
+access, public_url, endpoint, key_prefix, credentials_stored}`, the bucket's
+fields present only when one is set. `access` is `signed` when Threads gets
+signed links, so that no post depends on the bucket being public, and
+`public` when it gets `public_url`, which is present only then. `configured` is whether the bucket is set and
 its token stored; neither reads the Keychain. `--check` adds `valid` and,
 when it fails, `error`; `lifecycle` (`expires`, `none` or `unreadable`) and,
 when `expires`, `lifecycle_days`, the fewest days after which an enabled rule
 that covers every object under `threads/` deletes them; `warnings: [{code, message}]` with
 `no-lifecycle-rule` or `lifecycle-unreadable`, which leave `valid` true and
-the exit 0; and when the bucket holds a video, `public_checked` (that
-video's public address) and `public_ok`. `hosting-set-r2/v1` is the same
+the exit 0. For `signed` it also adds `link_ok`, that R2 takes a signed link,
+and when the bucket holds a video `link_checked`, the key the link served;
+for `public`, when the bucket holds a video, `public_checked` (that video's
+public address) and `public_ok`. `hosting-set-r2/v1` is the same
 fields with `token_stored`, whether this run stored a token.
 `hosting-unset/v1` is `{schema, settings_removed, token_deleted}`.
 
@@ -140,6 +147,6 @@ fields with `token_stored`, whether this run stored a token.
 
 0 done; 2 bad input; 3 sign-in missing, expired or short of a permission,
 or the R2 token missing or refused; 4 no such post or comment; 5 Meta or R2
-refused or failed (reason `not_public`: the bucket's public address does not
-serve the video); 6 a write needs `--force`. An error is `{"error": {"code",
+refused or failed (reason `not_served`: a signed link serves another file;
+`not_public`: the bucket's public address does not serve the video); 6 a write needs `--force`. An error is `{"error": {"code",
 "message", "reason"?, "remedy"?}}`.

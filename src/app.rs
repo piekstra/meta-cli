@@ -131,17 +131,15 @@ pub fn owner_steps(redirect: &str, port: u16) -> Vec<String> {
              account when Facebook asks. The redirect page forwards each answer to meta on \
              http://127.0.0.1:{port}/callback."
         ),
-        "Video hosting for Threads: Threads fetches each video from a public https address; Instagram and \
-         Facebook take the local file. meta puts each Threads video in a public Cloudflare R2 bucket. Create a \
-         Cloudflare account, then in the dashboard go to Storage & databases > R2 > Overview and complete the \
+        "Video hosting for Threads: Threads fetches each video from an https address; Instagram and Facebook \
+         take the local file. meta puts each Threads video in a private Cloudflare R2 bucket and gives Threads \
+         a signed link to it, good for an hour. Create a Cloudflare account, then in the dashboard go to Storage & databases > R2 > Overview and complete the \
          checkout that adds R2 to the account (free within its monthly allowance)."
             .into(),
         "R2 > Create bucket: a name such as `example-threads-videos`, location Automatic (meta uses R2's default \
-         endpoint, which does not reach a bucket in the EU or FedRAMP jurisdiction)."
-            .into(),
-        "The bucket > Settings > Public Development URL > Enable, and type `allow`. Copy the address it shows \
-         (https://pub-<hash>.r2.dev). r2.dev is rate-limited and meant for development; a custom domain \
-         (Settings > Custom Domains > Add) avoids that, and its address takes the r2.dev one's place."
+         endpoint, which does not reach a bucket in the EU or FedRAMP jurisdiction). Keep it private, as a new \
+         bucket is: Settings > Public Development URL disabled, no custom domain. R2 has no spending limit, and \
+         it charges for every read of a public address past the free allowance but for no request it refuses."
             .into(),
         "The bucket > Settings > Object Lifecycle Rules > Add rule: every object (or the prefix `threads/`), \
          deleted 1 day after upload. meta never deletes an object; this rule does."
@@ -150,9 +148,11 @@ pub fn owner_steps(redirect: &str, port: u16) -> Vec<String> {
          & Write, limited to the bucket. Copy the Access Key ID and the Secret Access Key (shown once), and the \
          Account ID from R2's Overview."
             .into(),
-        "`meta hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --public-url <PUBLIC_URL> \
-         --access-key-id <ACCESS_KEY_ID> --stdin` with the Secret Access Key on standard input, then `meta \
-         hosting status --check`."
+        "Manage account > Billing > Billable usage > Create budget alert: a threshold of 1 USD, to your email. It \
+         warns; nothing stops at it."
+            .into(),
+        "`meta hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> \
+         --stdin` with the Secret Access Key on standard input, then `meta hosting status --check`."
             .into(),
     ]
 }
@@ -169,6 +169,8 @@ mod tests {
         }
         assert!(steps.contains("https://example.com/cb"));
         assert!(steps.contains("meta hosting set-r2") && steps.contains("1 day after upload"));
+        assert!(steps.contains("Keep it private") && steps.contains("Create budget alert"));
+        assert!(!steps.contains("--public-url"));
         assert_eq!(scope_list(THREADS_SCOPES).split(',').count(), 5);
     }
 }

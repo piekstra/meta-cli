@@ -1,11 +1,13 @@
-//! `meta hosting set-r2|status|unset`: the public Cloudflare R2 bucket meta
-//! puts each Threads video in, since Threads takes a video only as an
-//! address it fetches.
+//! `meta hosting set-r2|status|unset`: the Cloudflare R2 bucket meta puts
+//! each Threads video in, since Threads takes a video only as an address it
+//! fetches. The bucket stays private and Threads gets a signed link, unless
+//! `--public-url` names a public address.
 //!
-//! The account id, the bucket and its public address are configuration; the
+//! The account id, the bucket and any public address are configuration; the
 //! bucket's API token (its access key id and secret access key) is one vault
 //! entry. `status` reads the config and whether the entry exists, which
-//! reads no Keychain item; `--check` reads the token and lists the bucket.
+//! reads no Keychain item; `--check` reads the token, lists the bucket and
+//! tries a signed link.
 
 use pk_cli_core::{output, CliError, Reason};
 use pk_cli_http::BlockingTransport;
@@ -31,18 +33,42 @@ pub fn run(ctx: &Ctx, cmd: &HostingCmd) -> Result<(), CliError> {
 /// The command that stores the bucket, for remedies.
 pub fn set_r2_hint() -> String {
     format!(
-        "`{BIN} hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --public-url <PUBLIC_URL> \
-         --access-key-id <ACCESS_KEY_ID> --stdin` with the secret access key on standard input \
-         (README: Video hosting for Threads)"
+        "`{BIN} hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> \
+         --stdin` with the secret access key on standard input (README: Video hosting for Threads)"
     )
 }
 
+/// How Threads gets a video from the bucket: `signed`, by a link to the one
+/// object, or `public`, at the bucket's public address.
+pub fn access(settings: &R2Settings) -> &'static str {
+    match settings.public_address() {
+        Some(_) => "public",
+        None => "signed",
+    }
+}
+
+/// The same, as a sentence about the bucket in a `hosting` document.
+fn place(v: &Value) -> String {
+    let bucket = v["bucket"].as_str().unwrap_or("-");
+    match v["public_url"].as_str() {
+        Some(url) => format!("Threads videos go to the R2 bucket {bucket}, public at {url}."),
+        None => format!(
+            "Threads videos go to the R2 bucket {bucket}; Threads gets each by a signed link, good for {} minutes.",
+            r2::LINK_SECONDS / 60
+        ),
+    }
+}
+
 fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
-    let given = a.account_id.is_some() || a.bucket.is_some() || a.public_url.is_some() || a.access_key_id.is_some();
+    let given = a.account_id.is_some()
+        || a.bucket.is_some()
+        || a.public_url.is_some()
+        || a.no_public_url
+        || a.access_key_id.is_some();
     if !given {
         return Err(CliError::Usage(
-            "give the bucket's settings (--account-id, --bucket, --public-url), its token (--access-key-id \
-             with --stdin), or both"
+            "give the bucket's settings (--account-id, --bucket, --public-url or --no-public-url), its token \
+             (--access-key-id with --stdin), or both"
                 .into(),
         ));
     }
@@ -66,16 +92,19 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
         old.as_ref().map(|o| o.bucket.as_str()),
         config::check_r2_bucket,
     )?;
-    let public_url = pick(
-        &a.public_url,
-        old.as_ref().map(|o| o.public_url.as_str()),
-        config::check_r2_public_url,
-    )?;
-    let (Some(account_id), Some(bucket), Some(public_url)) = (account_id, bucket, public_url) else {
+    let public_url = if a.no_public_url {
+        None
+    } else {
+        pick(
+            &a.public_url,
+            old.as_ref().and_then(R2Settings::public_address),
+            config::check_r2_public_url,
+        )?
+    };
+    let (Some(account_id), Some(bucket)) = (account_id, bucket) else {
         let missing: Vec<&str> = [
             ("--account-id", a.account_id.is_none()),
             ("--bucket", a.bucket.is_none()),
-            ("--public-url", a.public_url.is_none()),
         ]
         .iter()
         .filter(|(_, m)| *m)
@@ -114,11 +143,7 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
     let mut v = strip_nulls(v);
     v["token_stored"] = creds.is_some().into();
     output::emit(ctx.json(), "hosting-set-r2", v, |v| {
-        println!(
-            "Threads videos go to the R2 bucket {}, public at {}.",
-            v["bucket"].as_str().unwrap_or("-"),
-            v["public_url"].as_str().unwrap_or("-")
-        );
+        println!("{}", place(v));
         if v["token_stored"] == true {
             println!("Its API token is in the Keychain vault.");
         } else if v["credentials_stored"] != true {
@@ -138,7 +163,8 @@ fn settings_json(cfg: &crate::config::Config, stored: bool) -> Value {
         "provider": r2.map(|_| "r2"),
         "account_id": r2.map(|r| r.account_id.clone()),
         "bucket": r2.map(|r| r.bucket.clone()),
-        "public_url": r2.map(|r| r.public_url.clone()),
+        "access": r2.map(access),
+        "public_url": r2.and_then(R2Settings::public_address),
         "endpoint": r2.map(|r| format!("https://{}.r2.cloudflarestorage.com", r.account_id)),
         "key_prefix": r2.map(|_| r2::KEY_PREFIX),
         "credentials_stored": stored,
@@ -175,26 +201,26 @@ fn status(ctx: &Ctx, a: &HostingStatusArgs) -> Result<(), CliError> {
             );
             return;
         }
-        println!(
-            "Threads videos go to the R2 bucket {} (account {}), public at {}.",
-            v["bucket"].as_str().unwrap_or("-"),
-            v["account_id"].as_str().unwrap_or("-"),
-            v["public_url"].as_str().unwrap_or("-")
-        );
+        println!("{}", place(v));
+        println!("Cloudflare account: {}.", v["account_id"].as_str().unwrap_or("-"));
         if v["credentials_stored"] != true {
             println!("Its API token is not stored: `{BIN} hosting set-r2 --access-key-id <ID> --stdin`.");
         }
-        match (v["valid"].as_bool(), v["public_ok"].as_bool()) {
-            (Some(false), _) => println!("Check failed: {}", v["error"]["message"].as_str().unwrap_or("-")),
-            (Some(true), Some(true)) => println!(
+        match v["valid"].as_bool() {
+            Some(false) => println!("Check failed: {}", v["error"]["message"].as_str().unwrap_or("-")),
+            Some(true) if v["link_ok"] == true => println!(
+                "Checked: the token lists the bucket, and R2 takes a signed link. No post depends on public \
+                 access; whether it is off shows only in the dashboard (the bucket > Settings)."
+            ),
+            Some(true) if v["public_ok"] == true => println!(
                 "Checked: the token lists the bucket, and {} is served publicly.",
                 v["public_checked"].as_str().unwrap_or("-")
             ),
-            (Some(true), _) => println!(
+            Some(true) => println!(
                 "Checked: the token lists the bucket. It holds no video yet, so the public address is checked \
                  on the first post."
             ),
-            (None, _) => {}
+            None => {}
         }
         if let Some(d) = v["lifecycle_days"].as_u64() {
             println!("A lifecycle rule deletes its videos {d} day(s) after upload.");
@@ -209,10 +235,11 @@ fn status(ctx: &Ctx, a: &HostingStatusArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// List the bucket with the token, read its lifecycle rules, and when it
-/// holds a video, read that video's public address. A bucket whose rules do
-/// not delete meta's objects, or cannot be read, is a warning: the token
-/// works, and the videos may stay public.
+/// List the bucket with the token, read its lifecycle rules, and try what
+/// Threads will be given: a signed link, to a video the bucket holds or to
+/// none, or for a bucket with a public address, a held video's. A bucket
+/// whose rules do not delete meta's objects, or cannot be read, is a
+/// warning: the token works, and the videos may stay.
 fn check(ctx: &Ctx, store: &store::Store, settings: &R2Settings) -> Result<Vec<(&'static str, Value)>, CliError> {
     let creds = store.r2()?.ok_or_else(no_token)?;
     let hosts = ctx.hosts(&ctx.config()?);
@@ -232,8 +259,8 @@ fn check(ctx: &Ctx, store: &store::Store, settings: &R2Settings) -> Result<Vec<(
             Some(json!({
                 "code": "no-lifecycle-rule",
                 "message": format!(
-                    "no lifecycle rule deletes objects under {}: each video stays public until someone deletes \
-                     it ({rule})",
+                    "no lifecycle rule deletes objects under {}: each video stays in the bucket until someone \
+                     deletes it ({rule})",
                     r2::KEY_PREFIX
                 ),
             }))
@@ -252,14 +279,31 @@ fn check(ctx: &Ctx, store: &store::Store, settings: &R2Settings) -> Result<Vec<(
     if let Some(w) = warning {
         out.push(("warnings", json!([w])));
     }
-    if let Some((key, size)) = listed {
-        let url = r2::public_url(settings, &key);
-        out.push(("public_checked", url.clone().into()));
-        r2::check_public(&transport, &hosts.public(&url), &url, size)?;
-        out.push(("public_ok", true.into()));
+    if settings.public_address().is_some() {
+        if let Some((key, size)) = listed {
+            let url = r2::public_url(settings, &key).unwrap_or_default();
+            out.push(("public_checked", url.clone().into()));
+            r2::check_public(&transport, &hosts.public(&url), &url, size)?;
+            out.push(("public_ok", true.into()));
+        }
+        return Ok(out);
     }
+    match listed {
+        Some((key, size)) => {
+            bucket.check_link(&bucket.link(&key), &key, Some(size))?;
+            out.push(("link_checked", key.into()));
+        }
+        None => {
+            let key = format!("{}{NO_SUCH_VIDEO}", r2::KEY_PREFIX);
+            bucket.check_link(&bucket.link(&key), &key, None)?;
+        }
+    }
+    out.push(("link_ok", true.into()));
     Ok(out)
 }
+
+/// A key meta never puts a video at: its videos' are 16 hex digits.
+const NO_SUCH_VIDEO: &str = "no-such-video.mp4";
 
 /// No R2 token in the vault: exit 3, naming the command that stores one.
 pub fn no_token() -> CliError {

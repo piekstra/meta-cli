@@ -61,7 +61,7 @@ pub enum Command {
     /// Non-secret settings: the app ids, the Page, the Graph API version.
     #[command(subcommand)]
     Config(ConfigCmd),
-    /// Where meta puts the videos Threads fetches: a public Cloudflare R2
+    /// Where meta puts the videos Threads fetches: a private Cloudflare R2
     /// bucket. With it set, `posts create --platform threads` needs no
     /// --video-url.
     #[command(subcommand)]
@@ -211,7 +211,7 @@ pub struct CreateArgs {
     /// The video file (MP4). Instagram and Facebook take it from here.
     /// Threads takes only an address: --video-url, or with R2 hosting set
     /// (`meta hosting set-r2`) meta puts the file in the bucket and gives
-    /// Threads its public address.
+    /// Threads a signed link to it.
     #[arg(value_name = "VIDEO")]
     pub video: PathBuf,
     /// The caption.
@@ -351,7 +351,7 @@ pub struct ApiCmd {
 #[derive(Subcommand, Debug)]
 pub enum HostingCmd {
     /// Store the R2 bucket for Threads videos (hosting-set-r2/v1): the
-    /// account id, the bucket and its public address in the config, and its
+    /// account id, the bucket and any public address in the config, and its
     /// API token's access key id and secret access key, read from standard
     /// input, in the Keychain vault. Any part can be given again alone.
     SetR2(SetR2Args),
@@ -371,10 +371,14 @@ pub struct SetR2Args {
     /// The bucket's name.
     #[arg(long, value_name = "NAME")]
     pub bucket: Option<String>,
-    /// The bucket's public address: its r2.dev address
-    /// (https://pub-<hash>.r2.dev) or a custom domain.
+    /// The bucket's public address, if it has one: its r2.dev address
+    /// (https://pub-<hash>.r2.dev) or a custom domain. Leave it out for a
+    /// private bucket: Threads gets a signed link to each video instead.
     #[arg(long, value_name = "URL")]
     pub public_url: Option<String>,
+    /// Forget the public address: Threads gets signed links again.
+    #[arg(long, conflicts_with = "public_url")]
+    pub no_public_url: bool,
     /// The R2 API token's Access Key ID; its Secret Access Key comes on
     /// standard input (--stdin).
     #[arg(long, value_name = "ID", requires = "stdin")]
@@ -387,9 +391,9 @@ pub struct SetR2Args {
 #[derive(Args, Debug)]
 pub struct HostingStatusArgs {
     /// Also list the bucket with the stored token, read its lifecycle rules
-    /// (a warning when none deletes `threads/`), and read a video's public
-    /// address when the bucket holds one: requests to R2, which read the
-    /// Keychain.
+    /// (a warning when none deletes `threads/`), and check that R2 takes a
+    /// signed link, or when the bucket has a public address, that a video is
+    /// served there: requests to R2, which read the Keychain.
     #[arg(long)]
     pub check: bool,
 }

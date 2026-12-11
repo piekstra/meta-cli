@@ -9,7 +9,7 @@ use pk_cli_core::transport::{require_secure_url, HttpRequest, Transport};
 use pk_cli_core::{block_on, CliError};
 use serde_json::Value;
 
-use crate::BIN;
+use crate::{sigv4, BIN};
 
 /// Largest video meta sends: Instagram's Reels limit, 300 MB, is the
 /// smallest of the three platforms'.
@@ -101,7 +101,7 @@ impl Answer {
             .as_str()
             .map(|t| format!("{t}: "))
             .unwrap_or_default();
-        let text: String = format!("{kind}{msg}")
+        let text: String = sigv4::redact(&format!("{kind}{msg}"))
             .chars()
             .filter(|c| !c.is_control())
             .take(300)
