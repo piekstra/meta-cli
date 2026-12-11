@@ -35,7 +35,7 @@ Facebook leaves `shares` out of a post nobody has shared, so meta reports
 |---|---|
 | `more-posts` | the list stopped at `--limit` |
 | `insights-missing` | some posts' views could not be read; their counts are `null` |
-| `platform-failed` | one platform failed while others answered; its error is in the message |
+| `platform-failed` | one platform failed while others answered; its error is in the message. Never for `access_blocked`, which is the whole command's error |
 
 ## Comments
 
@@ -67,8 +67,8 @@ reply in it, leaving out comments we hid. `truncated` is `true` when older
 posts were not read or a thread was cut.
 
 `comment-reply/v1` is `{schema, platform, post_id, comment_id, text,
-dry_run, reply_id, url}` with the extras `already`, `verified` and
-`warning`. `reply_id` is absent on a dry run. `text` is what was sent, with
+dry_run, reply_id, url}` with the extras `already`, `verified`, `warning`
+and `warning_reason`. `reply_id` is absent on a dry run. `text` is what was sent, with
 the `@author ` prefix when the answer goes to a reply. `already` is `true`
 when the same reply was already there and nothing was sent; `verified` is
 whether the reply showed in the thread when read back. `--like` is refused
@@ -78,10 +78,11 @@ whether the reply showed in the thread when read back. `--like` is refused
 
 `post-create/v1` is `{schema, platform, status, dry_run, id, url,
 scheduled_at, caption, video}` with the extras `kind`, `container_id`,
-`published_at`, `video_url`, `hosted`, `topic_tag`, `verified` and
-`warning`, fields without a value left out. `dry_run` is `true` exactly
+`published_at`, `video_url`, `hosted`, `topic_tag`, `verified`, `warning`
+and `warning_reason`, fields without a value left out. `dry_run` is `true` exactly
 when `status` is `dry_run`. `verified` is whether the post was read back
-after publishing; `warning` says why not. `video_url` is the address the
+after publishing; `warning` says why not, and `warning_reason` is that
+failure's `reason` when it has one. `video_url` is the address the
 platform fetched the video from: `--video-url`, or the object's public
 address for a Threads post through an R2 bucket that has one. A Threads post
 from a private bucket has none: its signed link is a credential, and no
@@ -122,7 +123,8 @@ through the R2 bucket (`hosting set-r2`):
 `auth-status/v1`, `auth-login/v1`, `auth-logout` and `auth-set-app` follow
 piekstra-cli/1. `auth-status/v1` adds `platforms: [{platform, signed_in, id,
 account, valid?, expires_at?, error?}]`; `--check` reads each account once
-to fill `valid`.
+to fill `valid`, and stops at one whose error is `access_blocked`, leaving
+`valid` out of the accounts after it.
 
 ## Video hosting documents
 
@@ -146,7 +148,21 @@ fields with `token_stored`, whether this run stored a token.
 ## Exit codes
 
 0 done; 2 bad input; 3 sign-in missing, expired or short of a permission,
-or the R2 token missing or refused; 4 no such post or comment; 5 Meta or R2
+or the R2 token missing or refused, or Meta has blocked API access (reason
+`access_blocked`); 4 no such post or comment; 5 Meta or R2
 refused or failed (reason `not_served`: a signed link serves another file;
 `not_public`: the bucket's public address does not serve the video); 6 a write needs `--force`. An error is `{"error": {"code",
 "message", "reason"?, "remedy"?}}`.
+
+`access_blocked` means no call to any of the three platforms works until the
+account's owner opens Facebook and Meta's app dashboard and confirms what
+they ask for. Signing in again does not help, and a caller should make no
+more calls, for any platform. The command made none after the one refused,
+and what it had read by then is not reported.
+
+Exit 3 from `posts create` means nothing was published. Once Facebook has
+taken a post, a sign-in it then refuses, or a block, is `status: processing`
+with `verified: false` and a `warning`, exit 0, so that nobody sends the post
+again. Any post or reply that went out just before a block says so the same
+way: exit 0 with `warning_reason: access_blocked`, which a caller should
+answer as it does the error, by making no more calls.

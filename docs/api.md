@@ -31,9 +31,22 @@ it); Meta supports a version for about two years.
 |---|---|---|
 | 190, 102 | token expired or revoked | 3, `auth login` |
 | 10, 200–299 | a permission missing | 3, the permission named |
+| any with subcode 5258005 or a block's words; 190 with subcode 459 or 464 | API access blocked until the account's owner confirms something | 3, reason `access_blocked` |
 | 4, 17, 32, 613, 80001–80014 | a rate limit (app, user, Page, custom, business use case) | 5, after honoring `Retry-After` up to a limit |
 | 100 with subcode 33 | no such object, or no access to it | 4 |
 | 100, 368, 9004, 9007, 2207001–2207999 | a write refused: a bad parameter, a blocked action, a media fetch, an Instagram publishing rule | 5 |
+
+Meta can block API access to an account all at once, on all three platforms,
+until its owner confirms something on Facebook. Every call then answers
+HTTP 400 with code 200, the code a missing permission has: "API access
+blocked." with subcode 5258005 on Instagram and Threads, and "Cannot call API
+for app … on behalf of user …" on Facebook. Meta's error guide lists neither.
+`graph::says_blocked` tells a block by the subcode or the words. Code 190
+with subcode 459 (the user is checkpointed) or 464 (the user is
+unconfirmed), for which the guide says to log in at facebook.com "to correct
+an issue", counts as one too. A new sign-in lifts none of them, so the error
+never asks for one, and a block ends the command: nothing retries it, and a
+read of several platforms or posts makes no further call.
 
 An answer of HTTP 500, 502, 503 or 504 is tried up to three times in all,
 and a 429 or a rate-limit code only when Meta marks it `is_transient` or

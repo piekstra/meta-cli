@@ -9,7 +9,7 @@ use super::{to_json, Ctx};
 use crate::app;
 use crate::dto::Account;
 use crate::platform::Platform;
-use crate::{BIN, REPO};
+use crate::{graph, BIN, REPO};
 
 pub fn registration(ctx: &Ctx) -> Result<(), CliError> {
     let cfg = ctx.config()?;
@@ -59,7 +59,7 @@ pub fn accounts(ctx: &Ctx) -> Result<(), CliError> {
     for p in &platforms {
         match account(&signed, *p) {
             Ok(v) => items.push(v),
-            Err(e) if platforms.len() == 1 => return Err(e),
+            Err(e) if platforms.len() == 1 || graph::is_blocked(&e) => return Err(e),
             Err(e) => warnings.push(("platform-failed".into(), format!("{}: {}", p.title(), e.message()))),
         }
     }
@@ -136,9 +136,8 @@ fn account(signed: &Signed, p: Platform) -> Result<Value, CliError> {
             let url = handle.as_ref().map(|u| format!("https://www.threads.com/@{u}"));
             // Followers come from the profile's insights; a sign-in without
             // threads_manage_insights reads none, which is not an error.
-            let followers = api
-                .get("/me/threads_insights", &[("metric", "followers_count".to_string())])
-                .ok()
+            let insights = api.get("/me/threads_insights", &[("metric", "followers_count".to_string())]);
+            let followers = graph::unless_blocked(insights)?
                 .and_then(|v| crate::instagram::metric(&v, "followers_count"))
                 .map(Value::from)
                 .unwrap_or(Value::Null);
