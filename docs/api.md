@@ -250,9 +250,9 @@ public address bills every read past 10 million a month to the owner, and
   404 says R2 took the signature. The link is made after the upload, so its
   hour starts then. Whoever holds it can read the video, so meta never
   prints it, and takes it out of any error that quotes it.
-- **Unverified**: that Threads fetches from a signed link. Its
-  documentation says only that the video must be on a public server; a
-  fetcher that sends a HEAD first gets 403. `posts create --platform threads
+- Threads fetches from a signed link, though its documentation says only
+  that the video must be on a public server: a container made from one
+  reached `FINISHED` in December 2026. `posts create --platform threads
   --hold` tests it without posting: it makes the container, waits for
   `FINISHED` and stops, and a container never published expires in 24 hours.
   `FAILED_DOWNLOADING_VIDEO` there means Threads did not fetch it.
@@ -269,8 +269,8 @@ public address bills every read past 10 million a month to the owner, and
   (`threads/2027/`) or with such a filter may leave a video, so it does not
   count. 404 `NoSuchLifecycleConfiguration` means none. R2 gives a new
   bucket a rule that only aborts unfinished multipart uploads, which deletes
-  nothing. **Unverified**: whether an Object Read & Write token may read the
-  rules (they are bucket settings); meta takes any refusal as "could not
+  nothing. An Object Read & Write token may not read the rules, which are
+  bucket settings (seen December 2026): meta takes any refusal as "could not
   read" and warns, so `--check` still passes.
 - Errors are XML, `<Error><Code>…</Code><Message>…</Message></Error>`:
   `SignatureDoesNotMatch`, `InvalidAccessKeyId` and `AccessDenied` with 403

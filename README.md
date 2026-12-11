@@ -118,11 +118,11 @@ charges nothing for a request it refuses.
 
     The account id and the bucket go in the config; the token's key id and
     secret go in the Keychain vault. `meta hosting status` reads only the
-    config. `--check` lists the bucket with the token, checks that R2 takes a
-    signed link, reads the lifecycle rules, and warns when none deletes the
-    videos or the token may not read them; then check step 15 in the
-    dashboard. The token cannot read whether the bucket is public: step 14
-    says where that shows. `meta hosting set-r2` takes any part again alone,
+    config. `--check` lists the bucket with the token and checks that R2 takes
+    a signed link. The token of step 16 cannot read the bucket's settings, so
+    `--check` warns that it could not read the lifecycle rules, and does not
+    say whether the bucket is public: the dashboard shows both (steps 14 and
+    15). `meta hosting set-r2` takes any part again alone,
     such as a new token. `meta hosting unset` removes both.
 
 A bucket can have a public address instead, its r2.dev address or a custom
