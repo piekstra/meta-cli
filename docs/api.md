@@ -12,8 +12,8 @@ correct this file and the fixtures with what Meta actually answers.
 | Graph video host | `graph-video.facebook.com` | the Page's token | Page videos (`/{page}/videos`) |
 | Upload host | `rupload.facebook.com` | `Authorization: OAuth <token>` | Instagram and Facebook Reel video bytes |
 | Threads API v1.0 | `graph.threads.com` | Threads' own OAuth, its own app id and secret | Threads posts, replies and counts |
-| R2's S3 API | `<account_id>.r2.cloudflarestorage.com` | SigV4 with the bucket's R2 API token | putting each Threads video in the owner's bucket |
-| The bucket's public address | `pub-<hash>.r2.dev` or a custom domain | none | the address Threads fetches the video from |
+| R2's S3 API | `<account_id>.r2.cloudflarestorage.com` | SigV4 with the bucket's R2 API token | putting each Threads video in the owner's bucket; a signed link is where Threads fetches it |
+| The bucket's public address, if it has one | `pub-<hash>.r2.dev` or a custom domain | none | where Threads fetches the video instead |
 
 The Graph API version is `v27.0` (`meta config set graph_version` changes
 it); Meta supports a version for about two years.
@@ -205,8 +205,13 @@ otherwise; `--facebook-as` overrides.
 
 ## Cloudflare R2, for Threads videos
 
-Read December 2026 from Cloudflare's R2 documentation; no bucket existed
-yet. The points marked **unverified** are to check on the first real post.
+Read December 2026 from Cloudflare's R2 documentation. The points marked
+**unverified** are to check on the first real post.
+
+The bucket is private and Threads gets a signed link. R2 has no spending
+limit (Cloudflare's Spend Management covers Workers and Durable Objects), a
+public address bills every read past 10 million a month to the owner, and
+"requests that fail during authentication or authorization are not charged".
 
 - Endpoint: `https://<account_id>.r2.cloudflarestorage.com`, path-style
   (`/<bucket>/<key>`). A bucket in the EU or FedRAMP jurisdiction has its
@@ -229,8 +234,28 @@ yet. The points marked **unverified** are to check on the first real post.
   body's MD5 in quotes, as on S3 (**unverified** on R2); meta compares it
   with the file's, and reuses an object only when its ETag is that MD5. A
   multipart upload's ETag (`<hex>-<parts>`) says nothing of the content, so
-  such an object is sent again. R2 takes a single PUT of up to 5 GB; meta sends at most
-  300 MB.
+  such an object is sent again. R2 takes a single PUT of up to 5 GB; meta
+  sends at most 100 MB, since R2 bills what is stored past 10 GB.
+- A signed link (S3's presigned URL): the object's address on the S3
+  endpoint with SigV4 in its query, `X-Amz-Algorithm`, `X-Amz-Credential`,
+  `X-Amz-Date`, `X-Amz-Expires` (R2 takes 1 to 604800 seconds; meta's is
+  3600), `X-Amz-SignedHeaders=host` and `X-Amz-Signature`, over the payload
+  hash `UNSIGNED-PAYLOAD`. `src/sigv4.rs` is tested against AWS's example in
+  "Authenticating Requests: Using Query Parameters". It does not work on a
+  custom domain. It is signed for GET alone: a HEAD on it, or any change to
+  the address, is 403 `SignatureDoesNotMatch`. So meta checks it with
+  `Range: bytes=0-0` before giving it to Threads, and wants 206 (or 200) with
+  the file's size. `hosting status --check` does the same to a video the
+  bucket holds; in an empty bucket it asks for one that does not exist, where
+  404 says R2 took the signature. The link is made after the upload, so its
+  hour starts then. Whoever holds it can read the video, so meta never
+  prints it, and takes it out of any error that quotes it.
+- **Unverified**: that Threads fetches from a signed link. Its
+  documentation says only that the video must be on a public server; a
+  fetcher that sends a HEAD first gets 403. `posts create --platform threads
+  --hold` tests it without posting: it makes the container, waits for
+  `FINISHED` and stops, and a container never published expires in 24 hours.
+  `FAILED_DOWNLOADING_VIDEO` there means Threads did not fetch it.
 - `GET /<bucket>?list-type=2&max-keys=1&prefix=threads%2F`
   (ListObjectsV2): `hosting status --check` lists one key to prove the token
   reads the bucket. An Object Read & Write token may list, read and write
@@ -253,7 +278,8 @@ yet. The points marked **unverified** are to check on the first real post.
   clock is more than 15 minutes off (exit 5); `NoSuchBucket` with 404
   (exit 5). meta retries a 429, 500, 502, 503 or 504 up to three tries in
   all.
-- The public address: the bucket's Public Development URL
+- The public address, where `--public-url` is set: the bucket's Public
+  Development URL
   (`https://pub-<hash>.r2.dev`, Settings > Public Development URL) or a
   custom domain (Settings > Custom Domains). An object `k` is at
   `<address>/k`. **r2.dev is rate-limited** and Cloudflare calls it a

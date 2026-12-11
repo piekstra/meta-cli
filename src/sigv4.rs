@@ -5,15 +5,23 @@
 //! The signature covers the method, the path, the query, every header the
 //! request carries when it is signed (and `host`, which the transport adds)
 //! and the payload's hash. A header added after signing, such as the
-//! `User-Agent`, is sent unsigned. The tests check the signer against the
-//! examples AWS publishes for S3, signature for signature.
+//! `User-Agent`, is sent unsigned.
+//!
+//! [`presign`] puts the signature in the URL instead: a link that makes its
+//! one request, with no other credential, until it expires. [`redact`]
+//! takes such a link out of a text. The tests check both signers against
+//! the examples AWS publishes for S3, signature for signature.
 
 use hmac::{Hmac, KeyInit, Mac};
 use pk_cli_core::transport::HttpRequest;
+use pk_cli_secrets::Secret;
 use sha2::{Digest, Sha256};
 
 /// The SHA-256 of an empty payload, the hash a GET or HEAD sends.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// A signed link's payload hash: whoever uses it sends the payload.
+const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 
@@ -216,6 +224,54 @@ pub fn sign(
     )
 }
 
+/// A link that makes `method` of `url` (with no query of its own) for
+/// `expires` seconds from `amz_date`, without the key: SigV4 in the query,
+/// over the method, the path, the query and `host`. Any other method, or a
+/// changed query, is refused. It is a credential until it expires, so it is
+/// a [`Secret`].
+pub fn presign(
+    method: &str,
+    url: &str,
+    creds: &Credentials<'_>,
+    scope: Scope<'_>,
+    amz_date: &str,
+    expires: u32,
+) -> Secret {
+    let (host, path, _) = split_url(url);
+    let date = amz_date.get(..8).unwrap_or(amz_date);
+    let cs = credential_scope(date, scope);
+    let query = canonical_query(&format!(
+        "X-Amz-Algorithm={ALGORITHM}&X-Amz-Credential={}&X-Amz-Date={amz_date}&X-Amz-Expires={expires}\
+         &X-Amz-SignedHeaders=host",
+        uri_encode(&format!("{}/{cs}", creds.access_key_id), false)
+    ));
+    let (canonical, _) = canonical_request(method, &path, &query, &[("host".into(), host)], UNSIGNED_PAYLOAD);
+    let sig = signature(
+        creds.secret_access_key,
+        date,
+        scope,
+        &string_to_sign(amz_date, &cs, &canonical),
+    );
+    Secret::new(format!("{url}?{query}&X-Amz-Signature={sig}"))
+}
+
+/// `text` with every signed link in it replaced by `[signed link]`: for
+/// text from a service that was given one, which may quote it, encoded or
+/// cut short. Every `X-Amz-` parameter is in the link's query, so the whole
+/// word around one goes.
+pub fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_inclusive(char::is_whitespace) {
+        if word.to_ascii_lowercase().contains("x-amz-") {
+            out.push_str("[signed link]");
+            out.extend(word.chars().last().filter(|c| c.is_whitespace()));
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
 /// The time as SigV4 writes it: `YYYYMMDDTHHMMSSZ`, UTC.
 pub fn amz_date(t: jiff::Timestamp) -> String {
     t.strftime("%Y%m%dT%H%M%SZ").to_string()
@@ -224,8 +280,9 @@ pub fn amz_date(t: jiff::Timestamp) -> String {
 #[cfg(test)]
 mod tests {
     //! AWS's S3 API Reference, "Signature Calculations for the Authorization
-    //! Header: Transferring Payload in a Single Chunk", section "Examples":
-    //! its example keys, requests and published signatures.
+    //! Header: Transferring Payload in a Single Chunk", section "Examples",
+    //! and "Authenticating Requests: Using Query Parameters", "An Example":
+    //! their example keys, requests and published signatures.
 
     use super::*;
 
@@ -303,6 +360,47 @@ mod tests {
         let req = HttpRequest::get("https://examplebucket.s3.amazonaws.com/?prefix=J&max-keys=2");
         assert!(signed(req, EMPTY_SHA256)
             .ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"));
+    }
+
+    #[test]
+    fn a_signed_link_matches_aws_s_example() {
+        let creds = Credentials {
+            access_key_id: AKID,
+            secret_access_key: SECRET,
+        };
+        let url = "https://examplebucket.s3.amazonaws.com/test.txt";
+        let link = presign("GET", url, &creds, US_EAST_1, WHEN, 86400);
+        assert_eq!(
+            link.expose(),
+            "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+             &X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request\
+             &X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host\
+             &X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+        );
+        // A link for another method is another link, and neither shows.
+        let head = presign("HEAD", url, &creds, US_EAST_1, WHEN, 86400);
+        assert_ne!(link.expose(), head.expose());
+        assert!(!format!("{link:?} {link}").contains("Amz"));
+    }
+
+    #[test]
+    fn a_signed_link_is_taken_out_of_a_text() {
+        let creds = Credentials {
+            access_key_id: AKID,
+            secret_access_key: SECRET,
+        };
+        let link = presign("GET", "https://h.example.com/a.mp4", &creds, US_EAST_1, WHEN, 60);
+        let link = link.expose();
+        let encoded = uri_encode(link, false);
+        let cut = &link[..link.len() - 30];
+        for quoted in [link, &encoded, cut, &link.to_lowercase(), &link.replace('&', "\\u0026")] {
+            assert_eq!(
+                redact(&format!("Could not fetch {quoted} (code 1)\nTry again")),
+                "Could not fetch [signed link] (code 1)\nTry again"
+            );
+        }
+        let plain = "No  link\there: https://h.example.com/a.mp4?x=1 ";
+        assert_eq!(redact(plain), plain);
     }
 
     #[test]

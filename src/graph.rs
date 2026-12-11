@@ -14,7 +14,7 @@ use pk_cli_core::transport::{percent_encode, HttpRequest, HttpResponse, Transpor
 use pk_cli_core::{block_on, CliError, Reason};
 use serde_json::Value;
 
-use crate::{now, BIN};
+use crate::{now, sigv4, BIN};
 
 /// How many times one request is tried on a transient answer.
 const ATTEMPTS: u32 = 3;
@@ -212,8 +212,10 @@ pub fn api_error(which: Which, resp: &HttpResponse) -> CliError {
     e
 }
 
+/// Meta's text as meta quotes it. It may quote the address of a video it was
+/// given, and a signed link there is a credential.
 fn printable(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(300).collect()
+    sigv4::redact(s).chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
 /// Meta's rate-limit codes: app (4), user (17), page (32), a custom limit

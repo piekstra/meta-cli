@@ -1,11 +1,18 @@
-//! Cloudflare R2 as the public address Threads fetches a video from.
+//! Cloudflare R2 as where Threads fetches a video from.
 //!
-//! Threads takes a video only as a public https address, which it fetches
-//! while the post is being published. meta puts the file in the owner's
-//! public R2 bucket through R2's S3 API (`PutObject`, signed with SigV4,
-//! region `auto`), checks that the bucket's public address serves it, and
-//! hands Threads that address. The bucket's lifecycle rule deletes the
-//! object about a day later; meta never deletes it.
+//! Threads takes a video only as an https address, which it fetches while
+//! the post is being published. meta puts the file in the owner's R2 bucket
+//! through R2's S3 API (`PutObject`, signed with SigV4, region `auto`),
+//! checks that the address it will hand Threads serves it, and hands it
+//! over. For a private bucket, the default, that address is a signed link
+//! to the one object, good for [`LINK_SECONDS`]; R2 charges nothing for a
+//! request it refuses, so a private bucket cannot run up a bill from
+//! strangers. A bucket with a public address (`hosting set-r2
+//! --public-url`) uses that. The bucket's lifecycle rule deletes the object
+//! about a day later; meta never deletes it.
+//!
+//! A signed link is a credential until it expires: it is a [`Secret`], and
+//! no message, note or document carries it.
 //!
 //! The key is the file's content (`threads/<16 hex of its SHA-256>.mp4`), so
 //! a retry of the same file finds the object already there and sends nothing,
@@ -18,6 +25,7 @@ use std::time::Duration;
 use md5::Md5;
 use pk_cli_core::transport::{require_secure_url, HttpRequest, HttpResponse, Transport};
 use pk_cli_core::{block_on, CliError, Reason};
+use pk_cli_secrets::Secret;
 use sha2::{Digest, Sha256};
 
 use crate::config::R2Settings;
@@ -40,8 +48,19 @@ pub const SCOPE: Scope<'static> = Scope {
 /// again starts its day over.
 pub const REUSE_WITHIN: u64 = 12 * 3600;
 
+/// How long a signed link works, in seconds: Threads fetches the video in
+/// the minutes after it is given one. R2 takes 1 second to 7 days.
+pub const LINK_SECONDS: u32 = 3600;
+
+/// The largest video meta puts in the bucket. R2 bills what is stored past
+/// 10 GB, and the videos are a few MB each.
+pub const MAX_HOSTED_BYTES: u64 = 100 * 1024 * 1024;
+
 /// The bucket's public address does not serve the object.
 pub const NOT_PUBLIC: Reason = Reason::Provider("not_public");
+
+/// A signed link does not serve the object.
+pub const NOT_SERVED: Reason = Reason::Provider("not_served");
 
 /// How many times one request to R2 is tried on a transient answer.
 const ATTEMPTS: u32 = 3;
@@ -105,9 +124,39 @@ pub fn file_type(path: &Path) -> (&'static str, &'static str) {
     }
 }
 
-/// An object's public address.
-pub fn public_url(settings: &R2Settings, key: &str) -> String {
-    format!("{}/{key}", settings.public_url)
+/// Why a file of `len` bytes is too large for the bucket, or `None`.
+pub fn too_large(len: u64) -> Option<String> {
+    let mb = |n: u64| n.div_ceil(1024 * 1024);
+    (len > MAX_HOSTED_BYTES).then(|| {
+        format!(
+            "{} MB; meta puts at most {} MB in the R2 bucket, which is free up to 10 GB",
+            mb(len),
+            mb(MAX_HOSTED_BYTES)
+        )
+    })
+}
+
+/// An object's public address; `None` in a private bucket.
+pub fn public_url(settings: &R2Settings, key: &str) -> Option<String> {
+    settings.public_address().map(|a| format!("{a}/{key}"))
+}
+
+/// The address Threads fetches an object from.
+#[derive(Debug)]
+pub enum Address {
+    Public(String),
+    /// A signed link, which reads the object for whoever holds it.
+    Signed(Secret),
+}
+
+impl Address {
+    /// The address itself, for the request to Threads only.
+    pub fn expose(&self) -> &str {
+        match self {
+            Address::Public(u) => u,
+            Address::Signed(l) => l.expose(),
+        }
+    }
 }
 
 /// What a HEAD of an object answered.
@@ -205,12 +254,59 @@ impl<'a, T: Transport> Bucket<'a, T> {
             )
             .user_agent(BIN, env!("CARGO_PKG_VERSION"));
             let resp = block_on(self.transport.send(signed))?;
-            let transient = resp.status == 429 || matches!(resp.status, 500 | 502 | 503 | 504);
-            if transient && attempt < ATTEMPTS {
+            if transient(&resp) && attempt < ATTEMPTS {
                 std::thread::sleep(pause(attempt));
                 continue;
             }
             return Ok(resp);
+        }
+    }
+
+    /// A link that reads the object at `key` for [`LINK_SECONDS`] from now.
+    /// It is signed for GET: R2 refuses any other method on it.
+    pub fn link(&self, key: &str) -> Secret {
+        let creds = Credentials {
+            access_key_id: &self.creds.access_key_id,
+            secret_access_key: &self.creds.secret_access_key,
+        };
+        sigv4::presign(
+            "GET",
+            &self.url(key),
+            &creds,
+            SCOPE,
+            &sigv4::amz_date(jiff::Timestamp::now()),
+            LINK_SECONDS,
+        )
+    }
+
+    /// Read the first byte of `key` by its signed link, as Threads will read
+    /// the video: the object is `len` bytes, or with `None` there is no such
+    /// object, which R2 says only of a link it takes.
+    pub fn check_link(&self, link: &Secret, key: &str, len: Option<u64>) -> Result<(), CliError> {
+        require_secure_url(&self.endpoint)?;
+        let mut attempt = 0;
+        let resp = loop {
+            attempt += 1;
+            let req = HttpRequest::get(link.expose())
+                .header("Range", "bytes=0-0")
+                .user_agent(BIN, env!("CARGO_PKG_VERSION"))
+                .timeout(Duration::from_secs(30));
+            let resp = block_on(self.transport.send(req))?;
+            if !transient(&resp) || attempt == ATTEMPTS {
+                break resp;
+            }
+            std::thread::sleep(pause(attempt));
+        };
+        match (resp.status, len) {
+            (404, None) => Ok(()),
+            (200 | 206, Some(len)) if served(&resp) == Some(len) => Ok(()),
+            (200 | 206, Some(len)) => Err(CliError::Upstream(format!(
+                "R2 serves {} for {key} where the file has {len}; Threads could not fetch the video",
+                size(served(&resp))
+            ))
+            .because(NOT_SERVED)
+            .with_remedy("run `posts create` again")),
+            _ => Err(self.refused(&resp, &format!("a signed link to {key}"))),
         }
     }
 
@@ -231,6 +327,9 @@ impl<'a, T: Transport> Bucket<'a, T> {
     /// sends it only when it is still the file `fp` was taken of: the one
     /// the post was checked with.
     pub fn put(&self, key: &str, path: &Path, content_type: &str, fp: &Fingerprint) -> Result<(), CliError> {
+        if let Some(why) = too_large(fp.len) {
+            return Err(CliError::Usage(format!("{}: {why}", path.display())));
+        }
         let url = self.url(key);
         let timeout = crate::upload::timeout_for(fp.len);
         let resp = self.send(
@@ -313,7 +412,7 @@ impl<'a, T: Transport> Bucket<'a, T> {
         let said = match (code.is_empty(), message.is_empty()) {
             (true, _) => String::new(),
             (false, true) => format!(": {code}"),
-            (false, false) => format!(": {code}: {message}"),
+            (false, false) => format!(": {code}: {}", sigv4::redact(&message)),
         };
         let bucket = &self.settings.bucket;
         let said = format!("R2 answered {} to {what}{said}", resp.status);
@@ -335,6 +434,29 @@ impl<'a, T: Transport> Bucket<'a, T> {
     }
 }
 
+/// An answer to try again after.
+fn transient(resp: &HttpResponse) -> bool {
+    matches!(resp.status, 429 | 500 | 502 | 503 | 504)
+}
+
+/// The whole length of what a GET or HEAD answered: the `Content-Length`,
+/// or a partial answer's total in its `Content-Range`.
+fn served(resp: &HttpResponse) -> Option<u64> {
+    let total = match resp.status {
+        200 => resp.header_value("content-length"),
+        206 => resp
+            .header_value("content-range")
+            .and_then(|v| v.rsplit_once('/'))
+            .map(|(_, total)| total),
+        _ => None,
+    };
+    total.and_then(|v| v.trim().parse().ok())
+}
+
+fn size(served: Option<u64>) -> String {
+    served.map_or("no size".to_string(), |n| format!("{n} bytes"))
+}
+
 /// A test's pause between tries is a millisecond; otherwise 2 s, then 4 s.
 fn pause(attempt: u32) -> Duration {
     if crate::store::hermetic() && std::env::var_os(crate::commands::posts::TEST_POLL_ENV).is_some() {
@@ -348,7 +470,7 @@ fn pause(attempt: u32) -> Duration {
 pub enum Lifecycle {
     /// An enabled rule deletes them this many days after upload.
     Expires(u64),
-    /// No rule deletes them: they stay public until someone deletes them.
+    /// No rule deletes them: they stay until someone deletes them.
     None,
     /// The rules could not be read (an Object Read & Write token may not
     /// read the bucket's settings), with why.
@@ -396,18 +518,20 @@ fn xml_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 /// What became of a video put in the bucket.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Hosted {
     pub key: String,
-    pub url: String,
+    /// What Threads is given to fetch it from.
+    pub address: Address,
     /// Whether this run sent the file; `false` when the bucket held it.
     pub uploaded: bool,
 }
 
 /// Put the video at `path`, whose checksums the post's checks took as `fp`,
-/// in the bucket unless it is there already, then check that its public
-/// address serves it. `probe` maps the public address to the one read
-/// (itself, or a test's).
+/// in the bucket unless it is there already, then check that the address
+/// Threads will fetch serves it: a signed link made after the upload, or
+/// the public address where the bucket has one. `probe` maps the public
+/// address to the one read (itself, or a test's).
 pub fn host_video<T: Transport>(
     bucket: &Bucket<'_, T>,
     probe: impl Fn(&str) -> String,
@@ -417,7 +541,6 @@ pub fn host_video<T: Transport>(
 ) -> Result<Hosted, CliError> {
     let (ext, content_type) = file_type(path);
     let key = fp.key(ext);
-    let url = public_url(bucket.settings, &key);
     let uploaded = match bucket.head(&key)? {
         Some(h) if h.reusable(fp, now()) => {
             note(&format!("R2 already holds {key}; sending nothing."));
@@ -433,8 +556,18 @@ pub fn host_video<T: Transport>(
             true
         }
     };
-    check_public(bucket.transport, &probe(&url), &url, fp.len)?;
-    Ok(Hosted { key, url, uploaded })
+    let address = match public_url(bucket.settings, &key) {
+        Some(url) => {
+            check_public(bucket.transport, &probe(&url), &url, fp.len)?;
+            Address::Public(url)
+        }
+        None => {
+            let link = bucket.link(&key);
+            bucket.check_link(&link, &key, Some(fp.len))?;
+            Address::Signed(link)
+        }
+    };
+    Ok(Hosted { key, address, uploaded })
 }
 
 /// Check that `shown`, read at `probe`, serves `len` bytes: a HEAD, or a
@@ -471,22 +604,11 @@ pub fn check_public<T: Transport>(transport: &T, probe: &str, shown: &str, len: 
             resp = block_on(transport.send(ask("GET").header("Range", "bytes=0-0")))
                 .map_err(|e| fail(format!("did not answer ({})", e.message()), &elsewhere))?;
         }
-        let served = match resp.status {
-            200 => resp
-                .header_value("content-length")
-                .and_then(|v| v.trim().parse::<u64>().ok()),
-            206 => resp
-                .header_value("content-range")
-                .and_then(|v| v.rsplit_once('/'))
-                .and_then(|(_, total)| total.trim().parse::<u64>().ok()),
-            _ => None,
-        };
-        match (resp.status, served) {
+        match (resp.status, served(&resp)) {
             (200 | 206, Some(n)) if n == len => return Ok(()),
             (200 | 206, n) => {
-                let size = n.map_or("no size".to_string(), |n| format!("{n} bytes"));
                 return Err(fail(
-                    format!("serves {size} where the file has {len}"),
+                    format!("serves {} where the file has {len}", size(n)),
                     "a cache in front of the bucket may hold an older answer; purge it, then post again",
                 ));
             }
@@ -601,7 +723,7 @@ mod tests {
         let settings = R2Settings {
             account_id: "abcdefabcdefabcdabcdefabcdefabcd".into(),
             bucket: "example-threads-videos".into(),
-            public_url: "https://videos.example.com".into(),
+            public_url: None,
         };
         let creds = R2Credentials {
             access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
@@ -617,6 +739,16 @@ mod tests {
         let e = bucket.put(&fp.key("mp4"), &path, "video/mp4", &fp).unwrap_err();
         assert_eq!((e.exit_code(), transport.0.get()), (2, 1), "{e:?}");
         assert!(e.message().contains("changed after meta checked it"), "{e:?}");
+
+        // A file over the bucket's limit: refused as well.
+        let over = Fingerprint {
+            len: MAX_HOSTED_BYTES + 1,
+            ..fp
+        };
+        let e = bucket.put("threads/x.mp4", &path, "video/mp4", &over).unwrap_err();
+        assert_eq!((e.exit_code(), transport.0.get()), (2, 1), "{e:?}");
+        assert!(e.message().contains("101 MB; meta puts at most 100 MB"), "{e:?}");
+        assert_eq!(too_large(MAX_HOSTED_BYTES), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

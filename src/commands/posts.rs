@@ -9,8 +9,9 @@
 //! Page video through `videos` with `published=false`.
 //!
 //! Threads fetches its video from an address. Without --video-url, meta
-//! puts the file in the owner's public R2 bucket first (`crate::r2`) and
-//! gives Threads the object's public address.
+//! puts the file in the owner's R2 bucket first (`crate::r2`) and gives
+//! Threads a signed link to it, or the bucket's public address where it has
+//! one.
 
 use std::io::Read;
 use std::path::Path;
@@ -30,7 +31,7 @@ use crate::dto::{one_line, Post, PostCreate};
 use crate::graph::{Api, Which, REFUSED};
 use crate::mp4::{self, VideoInfo};
 use crate::platform::Platform;
-use crate::{facebook, instagram, r2, store, threads, time, upload, BIN};
+use crate::{facebook, instagram, r2, sigv4, store, threads, time, upload, BIN};
 
 /// Between two reads of a container's or a video's processing state.
 const POLL: Duration = Duration::from_secs(10);
@@ -382,13 +383,29 @@ struct Plan {
 }
 
 /// Where a Threads video will be put: the bucket, the file's checksums as
-/// the checks read it, and the key and public address they give it. The
-/// upload sends only that content.
+/// the checks read it, and the key they give it. The upload sends only that
+/// content.
 struct HostPlan {
     settings: R2Settings,
     fp: r2::Fingerprint,
     key: String,
-    url: String,
+}
+
+impl HostPlan {
+    /// The video's public address; `None` in a private bucket.
+    fn public_url(&self) -> Option<String> {
+        r2::public_url(&self.settings, &self.key)
+    }
+
+    /// `hosted` in the output, `uploaded` once it is known. A signed link is
+    /// a credential, so it is said to be one and not shown.
+    fn json(&self, uploaded: Option<bool>) -> Value {
+        let url = self.public_url();
+        let access = super::hosting::access(&self.settings);
+        strip_nulls(json!({
+            "provider": "r2", "key": self.key, "access": access, "url": url, "uploaded": uploaded,
+        }))
+    }
 }
 
 impl Plan {
@@ -415,7 +432,13 @@ impl Plan {
             _ => format!("publish {what} to {place} as a {} now", self.kind()),
         };
         match &self.hosting {
-            Some(h) => format!("{said}, from R2 at {}", h.url),
+            Some(h) => match h.public_url() {
+                Some(url) => format!("{said}, from R2 at {url}"),
+                None => format!(
+                    "{said}, from the R2 bucket {} by a signed link to {}",
+                    h.settings.bucket, h.key
+                ),
+            },
             None => said,
         }
     }
@@ -475,7 +498,7 @@ fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
     let bad = |why: String| CliError::Usage(format!("{shown}: {why}"));
     if let Some(u) = &a.video_url {
         require_secure_url(u).map_err(|_| CliError::Usage("--video-url is an https address".into()))?;
-    } else if info.bytes > upload::MAX_VIDEO_BYTES {
+    } else if platform != Platform::Threads && info.bytes > upload::MAX_VIDEO_BYTES {
         return Err(bad(format!(
             "{} MB; meta uploads at most {} MB (or give --video-url)",
             info.bytes / (1024 * 1024),
@@ -518,14 +541,16 @@ fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
                     )
                     .with_remedy(super::hosting::set_r2_hint()));
                 };
+                if let Some(why) = r2::too_large(info.bytes) {
+                    return Err(bad(why).with_remedy("--video-url gives Threads the video from elsewhere"));
+                }
                 let (ext, _) = r2::file_type(&a.video);
                 let fp = r2::Fingerprint::of_file(&a.video)?;
                 if fp.len != info.bytes {
                     return Err(bad("changed while meta read it".into()));
                 }
                 let key = fp.key(ext);
-                let url = r2::public_url(&settings, &key);
-                hosting = Some(HostPlan { settings, fp, key, url });
+                hosting = Some(HostPlan { settings, fp, key });
             }
         }
         Platform::Facebook => {
@@ -689,8 +714,10 @@ fn base(plan: &Plan, status: &str, dry_run: bool) -> Map<String, Value> {
         v.insert("video_url".into(), u.clone().into());
     }
     if let Some(h) = &plan.hosting {
-        v.insert("video_url".into(), h.url.clone().into());
-        v.insert("hosted".into(), json!({"provider": "r2", "key": h.key, "url": h.url}));
+        if let Some(u) = h.public_url() {
+            v.insert("video_url".into(), u.into());
+        }
+        v.insert("hosted".into(), h.json(None));
     }
     if let Some(t) = &plan.topic_tag {
         v.insert("topic_tag".into(), t.clone().into());
@@ -832,16 +859,16 @@ fn publish_instagram(
 fn threads_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, CliError> {
     let (api, s) = signed.threads_api()?;
     let hosted = match &plan.hosting {
-        Some(h) => Some(host_on_r2(ctx, signed, plan, h)?),
+        Some(h) => Some((h, host_on_r2(ctx, signed, plan, h)?)),
         None => None,
     };
     let video_url = match &hosted {
-        Some(h) => h.url.clone(),
+        Some((_, on_r2)) => on_r2.address.expose().to_string(),
         None => plan.video_url.clone().unwrap_or_default(),
     };
     let mut form = vec![
         ("media_type", "VIDEO".to_string()),
-        ("video_url", video_url.clone()),
+        ("video_url", video_url),
         ("text", plan.caption.clone()),
     ];
     if let Some(t) = &plan.topic_tag {
@@ -850,14 +877,20 @@ fn threads_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, CliE
     let c = api.post(&format!("/{}/threads", s.user_id), &form)?;
     let container = id_of(&c, "id", "Threads' container")?;
     ctx.note("Threads is fetching and processing the video.");
-    wait_ready(&api, Platform::Threads, &container, plan.wait)?;
+    let by_link = matches!(&hosted, Some((_, h)) if matches!(h.address, r2::Address::Signed(_)));
+    wait_ready(&api, Platform::Threads, &container, plan.wait).map_err(|e| {
+        if by_link && e.message().contains("DOWNLOAD") {
+            e.with_remedy(format!(
+                "R2 served the signed link to meta, and Threads did not fetch it; try again, or give Threads a \
+                 public address: the bucket's public access on, then `{BIN} hosting set-r2 --public-url <URL>`"
+            ))
+        } else {
+            e
+        }
+    })?;
     let mut v = base(plan, "draft", false);
-    if let Some(h) = &hosted {
-        v.insert("video_url".into(), video_url.into());
-        v.insert(
-            "hosted".into(),
-            json!({"provider": "r2", "key": h.key, "url": h.url, "uploaded": h.uploaded}),
-        );
+    if let Some((h, on_r2)) = &hosted {
+        v.insert("hosted".into(), h.json(Some(on_r2.uploaded)));
     }
     v.insert("container_id".into(), container.clone().into());
     if plan.hold {
@@ -869,8 +902,8 @@ fn threads_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, CliE
 }
 
 /// Put the video in the R2 bucket (unless it holds it already) and check
-/// its public address, before Threads is asked to fetch it. Reads the
-/// bucket's token from the vault.
+/// that the address for Threads serves it, before Threads is asked to fetch
+/// it. Reads the bucket's token from the vault.
 fn host_on_r2(ctx: &Ctx, signed: &Signed, plan: &Plan, h: &HostPlan) -> Result<r2::Hosted, CliError> {
     let creds = signed.store.r2()?.ok_or_else(super::hosting::no_token)?;
     let bucket = r2::Bucket::new(
@@ -886,10 +919,13 @@ fn host_on_r2(ctx: &Ctx, signed: &Signed, plan: &Plan, h: &HostPlan) -> Result<r
         &h.fp,
         |m| ctx.note(m),
     )?;
-    ctx.note(format!(
-        "{} serves the video; Threads fetches it from there.",
-        hosted.url
-    ));
+    ctx.note(match &hosted.address {
+        r2::Address::Public(url) => format!("{url} serves the video; Threads fetches it from there."),
+        r2::Address::Signed(_) => format!(
+            "R2 serves the video by a signed link, good for {} minutes; Threads fetches it with that.",
+            r2::LINK_SECONDS / 60
+        ),
+    });
     Ok(hosted)
 }
 
@@ -1107,7 +1143,7 @@ fn wait_ready(
                 return Err(CliError::Upstream(format!(
                     "{} could not process the video: {}",
                     p.title(),
-                    one_line(why, 200)
+                    one_line(&sigv4::redact(why), 200)
                 ))
                 .because(REFUSED));
             }

@@ -5,9 +5,10 @@
 //! The binary runs with `META_KEYCHAIN_SERVICE` set, so it keeps its vault
 //! key in a file under the test's own config directory and never reads the
 //! real Keychain, and with `META_TEST_ROOT` pointing every Meta host, R2's
-//! S3 endpoint (`/r2/<account>/…`) and the bucket's public address
+//! S3 endpoint (`/r2/<account>/…`) and a bucket's public address
 //! (`/public/<host>/…`) at the stand-in on 127.0.0.1. No test reaches Meta
-//! or Cloudflare.
+//! or Cloudflare. The stand-in's Threads fetches a video by its signed link
+//! as Threads would: nothing but the link, and only while it lasts.
 
 #![allow(dead_code)]
 
@@ -135,6 +136,13 @@ pub struct State {
     pub expired: bool,
     /// Threads fails to fetch the video.
     pub threads_fetch_fails: bool,
+    /// The address Threads was last given for a video.
+    pub threads_video: Option<String>,
+    /// What Threads' errors quote after their own text: `{url}` is the
+    /// video's address.
+    pub threads_quotes: Option<String>,
+    /// Threads refuses the container itself.
+    pub threads_container_fails: bool,
     /// The upload host refuses the bytes.
     pub upload_fails: bool,
     /// The R2 bucket's objects by key.
@@ -145,6 +153,10 @@ pub struct State {
     pub public_head_status: Option<u16>,
     /// The public address reports this length for every object.
     pub public_length: Option<usize>,
+    /// R2 answers a signed link with this status.
+    pub link_status: Option<u16>,
+    /// R2 reports this length for every object read by a signed link.
+    pub link_length: Option<usize>,
     /// R2 answers a PUT with this ETag instead of the body's MD5.
     pub put_etag: Option<String>,
     /// R2 answers a lifecycle read with this status instead of the rule in
@@ -564,7 +576,17 @@ fn threads(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
             (200, v)
         }
         ("POST", r) if r == format!("{user}/threads") => match req.form("media_type").as_deref() {
-            Some("VIDEO") if req.form("video_url").is_some() => (200, fixture("threads/container-created.json")),
+            Some("VIDEO") if req.form("video_url").is_some() => {
+                st.threads_video = req.form("video_url");
+                if st.threads_container_fails {
+                    let message = quoted(st, "The media could not be fetched from this URI");
+                    return (
+                        400,
+                        json!({"error": {"message": message, "type": "OAuthException", "code": 9004}}),
+                    );
+                }
+                (200, fixture("threads/container-created.json"))
+            }
             Some("TEXT") => {
                 st.threads_pending = Some((
                     req.form("reply_to_id").unwrap_or_default(),
@@ -576,7 +598,9 @@ fn threads(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
         },
         ("GET", "/18500000000000001") => {
             if st.threads_fetch_fails {
-                (200, fixture("threads/container-error.json"))
+                let mut v = fixture("threads/container-error.json");
+                v["error_message"] = quoted(st, v["error_message"].as_str().unwrap()).into();
+                (200, v)
             } else {
                 (200, fixture("threads/container-finished.json"))
             }
@@ -590,6 +614,15 @@ fn threads(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
             _ => not_found(),
         },
         _ => not_found(),
+    }
+}
+
+/// Threads' error text, with what a test has it quote.
+fn quoted(st: &State, text: &str) -> String {
+    let url = st.threads_video.clone().unwrap_or_default();
+    match &st.threads_quotes {
+        Some(q) => format!("{text}: {}", q.replace("{url}", &url)),
+        None => text.to_string(),
     }
 }
 
@@ -633,11 +666,28 @@ impl Raw {
         r.content_length = Some(o.bytes.len());
         r
     }
+
+    /// An object as a GET answers it: whole, or its first byte when asked
+    /// for that range. `length` is the length it reports instead of its own.
+    fn read(o: &Object, range: Option<&str>, length: Option<usize>) -> Raw {
+        let total = length.unwrap_or(o.bytes.len());
+        if range != Some("bytes=0-0") {
+            let mut r = Raw::object(o, 200);
+            r.body = o.bytes.clone();
+            r.content_length = Some(total);
+            return r;
+        }
+        let mut r = Raw::object(o, 206);
+        r.headers.push(("Content-Range".into(), format!("bytes 0-0/{total}")));
+        r.content_length = None;
+        r.body = o.bytes[..1].to_vec();
+        r
+    }
 }
 
 /// R2's S3 endpoint (`/r2/<account>/<bucket>[/<key>]`), which checks each
-/// request's SigV4 signature against the test token, and the bucket's
-/// public address (`/public/<host>/<key>`), which takes no credential.
+/// request's SigV4 signature against the test token, in its headers or in a
+/// signed link's query, and the bucket's public address (`/public/<host>/<key>`), which takes no credential.
 fn storage(req: &Req, st: &mut State) -> Raw {
     if let Some(rest) = req.path.strip_prefix("/public/") {
         let (host, key) = rest.split_once('/').unwrap_or((rest, ""));
@@ -657,18 +707,16 @@ fn storage(req: &Req, st: &mut State) -> Raw {
         };
         return match (ours, st.objects.get(key), req.method.as_str()) {
             (true, Some(o), "HEAD") => sized(Raw::object(o, 200)),
-            (true, Some(o), "GET") if req.header("Range") == Some("bytes=0-0") => {
-                let mut r = Raw::object(o, 206);
-                r.headers
-                    .push(("Content-Range".into(), format!("bytes 0-0/{}", o.bytes.len())));
-                r.content_length = None;
-                r.body = o.bytes[..1].to_vec();
-                r
-            }
+            (true, Some(o), "GET") if req.header("Range").is_some() => Raw::read(o, req.header("Range"), None),
             _ => Raw::new(404),
         };
     }
-    if let Err(why) = check_signature(req) {
+    let by_link = req.q("X-Amz-Signature").is_some();
+    if let (true, Some(code)) = (by_link, st.link_status) {
+        return Raw::xml(code, "r2/error-access-denied.xml");
+    }
+    let checked = if by_link { check_link(req) } else { check_signature(req) };
+    if let Err(why) = checked {
         let mut r = Raw::xml(403, "r2/error-signature.xml");
         r.headers.push(("X-Test-Why".into(), why));
         return r;
@@ -704,6 +752,10 @@ fn storage(req: &Req, st: &mut State) -> Raw {
                 None => Raw::xml(200, "r2/list-objects-empty.xml"),
             }
         }
+        ("GET", k) if !k.is_empty() => match st.objects.get(k) {
+            Some(o) => Raw::read(o, req.header("Range"), st.link_length),
+            None => Raw::xml(404, "r2/error-no-such-key.xml"),
+        },
         ("HEAD", k) if !k.is_empty() => match st.objects.get(k) {
             Some(o) => Raw::object(o, 200),
             None => Raw::new(404),
@@ -783,6 +835,71 @@ fn check_signature(req: &Req) -> Result<(), String> {
     Ok(())
 }
 
+/// The request's query is a signed link's for the test token and R2's scope,
+/// its signature is the test secret's over this very request, and it has not
+/// expired. A link carries no credential but itself.
+fn check_link(req: &Req) -> Result<(), String> {
+    use meta::sigv4;
+    if req.header("Authorization").is_some() {
+        return Err("a signed link and an Authorization".into());
+    }
+    let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
+    let (signed, signature) = query.split_once("&X-Amz-Signature=").ok_or("no X-Amz-Signature last")?;
+    let get = |n: &str| req.q(n).ok_or(format!("no {n}"));
+    let when = get("X-Amz-Date")?;
+    let day = when.get(..8).ok_or("a short X-Amz-Date")?;
+    if get("X-Amz-Algorithm")? != "AWS4-HMAC-SHA256" || get("X-Amz-SignedHeaders")? != "host" {
+        return Err("another algorithm or other headers".into());
+    }
+    if get("X-Amz-Credential")? != format!("{R2_KEY_ID}/{day}/auto/s3/aws4_request") {
+        return Err("another credential".into());
+    }
+    let lasts: i64 = get("X-Amz-Expires")?
+        .parse()
+        .map_err(|_| "X-Amz-Expires is no number")?;
+    if !(1..=604_800).contains(&lasts) {
+        return Err(format!("X-Amz-Expires {lasts}"));
+    }
+    let at = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", when)
+        .and_then(|t| t.to_zoned(jiff::tz::TimeZone::UTC))
+        .map_err(|e| e.to_string())?
+        .timestamp();
+    let age = jiff::Timestamp::now().as_second() - at.as_second();
+    if !(-900..lasts).contains(&age) {
+        return Err(format!("expired: {age} s old"));
+    }
+    let host = [("host".to_string(), req.header("Host").unwrap_or("").to_string())];
+    let (canonical, _) = sigv4::canonical_request(&req.method, path, signed, &host, "UNSIGNED-PAYLOAD");
+    let scope = sigv4::Scope {
+        region: "auto",
+        service: "s3",
+    };
+    let sts = sigv4::string_to_sign(when, &sigv4::credential_scope(day, scope), &canonical);
+    if sigv4::signature(R2_SECRET, day, scope, &sts) != signature {
+        return Err("SignatureDoesNotMatch".into());
+    }
+    Ok(())
+}
+
+/// `method` on an address at the stand-in, with nothing added, as someone
+/// given only the address would: the status and the body's length.
+pub fn fetch(method: &str, url: &str) -> (u16, usize) {
+    let rest = url.strip_prefix("http://").expect("an address at the stand-in");
+    let (host, target) = rest.split_once('/').unwrap();
+    let mut s = TcpStream::connect(host).unwrap();
+    write!(
+        s,
+        "{method} /{target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    s.read_to_end(&mut answer).unwrap();
+    let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&answer[..end]).into_owned();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, answer.len() - end - 4)
+}
+
 static N: AtomicUsize = AtomicUsize::new(0);
 
 /// One test's world: its own config directory and vault, and its own
@@ -844,9 +961,18 @@ impl Env {
         self
     }
 
-    /// R2 hosting set as the owner would: the bucket, and the token's secret
-    /// on standard input.
+    /// R2 hosting set as the owner would: a private bucket, and the token's
+    /// secret on standard input.
     pub fn with_hosting(self) -> Env {
+        self.set_r2(&[])
+    }
+
+    /// The same, for a bucket with a public address.
+    pub fn with_public_hosting(self) -> Env {
+        self.set_r2(&["--public-url", R2_PUBLIC])
+    }
+
+    fn set_r2(self, extra: &[&str]) -> Env {
         self.cmd()
             .args([
                 "hosting",
@@ -855,16 +981,20 @@ impl Env {
                 R2_ACCOUNT,
                 "--bucket",
                 R2_BUCKET,
-                "--public-url",
-                R2_PUBLIC,
                 "--access-key-id",
                 R2_KEY_ID,
                 "--stdin",
             ])
+            .args(extra)
             .write_stdin(format!("{R2_SECRET}\n"))
             .assert()
             .success();
         self
+    }
+
+    /// The config file's path.
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.join("config/meta/config.json")
     }
 
     /// The vault key's file: removing it makes any read of the vault fail,

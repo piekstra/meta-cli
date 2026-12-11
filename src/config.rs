@@ -74,18 +74,38 @@ pub struct Config {
     pub r2: Option<R2Settings>,
 }
 
-/// The public Cloudflare R2 bucket meta puts each Threads video in, for
-/// Threads to fetch (`hosting set-r2`). The bucket's API token is in the
-/// vault, never here.
+/// The Cloudflare R2 bucket meta puts each Threads video in, for Threads to
+/// fetch (`hosting set-r2`). The bucket's API token is in the vault, never
+/// here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct R2Settings {
     /// The Cloudflare account id: 32 hex digits, the first label of the S3
     /// endpoint `https://<account_id>.r2.cloudflarestorage.com`.
     pub account_id: String,
     pub bucket: String,
+    /// The bucket's public address as it was stored; read it with
+    /// [`R2Settings::public_address`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+}
+
+impl R2Settings {
     /// The bucket's public address, its r2.dev address or a custom domain,
-    /// with no trailing `/`: an object `k` is at `<public_url>/k`.
-    pub public_url: String,
+    /// with no trailing `/`: an object `k` is at `<address>/k`. `None` for a
+    /// private bucket, whose videos Threads gets by signed links.
+    ///
+    /// R2's S3 endpoint serves nothing unsigned, so one stored here is no
+    /// public address: builds that required --public-url left it as the
+    /// stand-in for a private bucket.
+    pub fn public_address(&self) -> Option<&str> {
+        self.public_url.as_deref().filter(|u| !is_s3_endpoint(u))
+    }
+}
+
+/// Whether an address is R2's S3 endpoint, an account's or a bucket's.
+fn is_s3_endpoint(url: &str) -> bool {
+    let host = url.strip_prefix("https://").unwrap_or(url);
+    host.trim_end_matches('/').ends_with(".r2.cloudflarestorage.com")
 }
 
 impl Config {
@@ -241,7 +261,13 @@ pub fn check_r2_public_url(url: &str) -> Result<String, CliError> {
         && host
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
-    if ok {
+    if ok && is_s3_endpoint(host) {
+        Err(CliError::Usage(
+            "--public-url is the bucket's public address, and R2's S3 endpoint is private: leave --public-url \
+             out, and Threads gets signed links"
+                .into(),
+        ))
+    } else if ok {
         Ok(format!("https://{host}"))
     } else {
         Err(CliError::Usage(
@@ -281,9 +307,40 @@ mod tests {
             "https://videos.example.com?x=1",
             "https://user@videos.example.com",
             "https://localhost",
+            "https://abcdefabcdefabcdabcdefabcdefabcd.r2.cloudflarestorage.com",
         ] {
             assert!(check_r2_public_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_a_public_address_counts_as_one() {
+        let settings = |json: &str| serde_json::from_str::<R2Settings>(json).unwrap();
+        let account = "abcdefabcdefabcdabcdefabcdefabcd";
+        let with = |url: &str| {
+            settings(&format!(
+                r#"{{"account_id":"{account}","bucket":"example-videos","public_url":"{url}"}}"#
+            ))
+        };
+        assert_eq!(
+            with("https://pub-abcdef.r2.dev").public_address(),
+            Some("https://pub-abcdef.r2.dev")
+        );
+        // The stand-in earlier builds needed for a private bucket.
+        for s3 in [
+            format!("https://{account}.r2.cloudflarestorage.com"),
+            format!("https://example-videos.{account}.r2.cloudflarestorage.com"),
+            format!("https://{account}.eu.r2.cloudflarestorage.com"),
+        ] {
+            assert_eq!(with(&s3).public_address(), None, "{s3}");
+        }
+        assert_eq!(
+            with("https://r2.cloudflarestorage.com.example.com").public_address(),
+            Some("https://r2.cloudflarestorage.com.example.com")
+        );
+        let private = settings(&format!(r#"{{"account_id":"{account}","bucket":"example-videos"}}"#));
+        assert_eq!(private.public_address(), None);
+        assert!(!serde_json::to_string(&private).unwrap().contains("public_url"));
     }
 
     #[test]
