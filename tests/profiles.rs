@@ -465,6 +465,49 @@ fn the_first_move_of_the_old_settings_keeps_a_copy_for_a_rollback() {
     assert_eq!(read(&backup), before);
 }
 
+/// Upgrade, go back to 0.1 with the copy, change a setting there, upgrade
+/// again: the copy is the state 0.1 left last, not the first one.
+#[test]
+fn a_second_upgrade_replaces_the_copy_with_the_newer_state() {
+    let env = Env::signed_in();
+    as_before_profiles(&env);
+    let config = env.config_path();
+    let backup = config.with_file_name("config.json.pre-profiles");
+    let read = |p: &std::path::Path| -> Value { serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap() };
+    let upgrade = |page: &str| {
+        env.bare_cmd().args(["profiles", "adopt", "home"]).assert().success();
+        env.bare_cmd()
+            .args(["--profile", "home", "config", "set", "page", page])
+            .assert()
+            .success();
+    };
+    upgrade("First Upgrade");
+    assert!(read(&backup).get("page").is_none());
+
+    std::fs::copy(&backup, &config).unwrap();
+    let mut old = read(&config);
+    old["page"] = "Set In 0.1".into();
+    old["port"] = 50001.into();
+    std::fs::write(&config, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+    upgrade("Second Upgrade");
+    assert_eq!(read(&backup), old);
+    // What this version writes is never copied over it.
+    for args in [["page", "Later"], ["port", "50002"]] {
+        env.bare_cmd()
+            .args(["--profile", "home", "config", "set"])
+            .args(args)
+            .assert()
+            .success();
+    }
+    assert_eq!(read(&backup), old);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+}
+
 #[test]
 fn changes_at_once_all_land() {
     let env = Env::new();

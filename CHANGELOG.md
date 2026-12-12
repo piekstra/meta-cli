@@ -53,8 +53,9 @@ them under its name.
 meta 0.1 reads the account settings (app ids, Page, Instagram and Threads
 ids, R2 bucket) at the top of `~/.config/meta/config.json`. Adopting changes
 none of that, but the adopted profile's first config write moves them under
-its name; just before that write meta copies the file once to
-`config.json.pre-profiles` (never replaced afterwards; `auth logout --forget`
+its name; just before that write meta copies the file to
+`config.json.pre-profiles` (one copy, replaced only when a later upgrade from
+0.1 moves settings again; `auth logout --forget`
 and `profiles remove` of that profile delete it, since it names the account). The vault entries are
 not moved at any point. To go back to 0.1:
 

@@ -199,18 +199,18 @@ impl Ctx {
             view.set_account(was.clone());
             let out = change(&mut view)?;
             let now = view.account();
-            file.graph_version = view.graph_version;
-            file.redirect_page = view.redirect_page;
-            file.port = view.port;
             if now != was {
                 if self.adopted && !file.account().is_empty() {
-                    // The first write that moves the pre-profiles settings:
-                    // keep the file as it was, for a rollback to 0.1.
+                    // Settings meta 0.1 wrote, about to move: keep the file
+                    // as it was, for a rollback.
                     crate::config::backup_pre_profiles(&self.store_cfg, file)?;
                     file.set_account(crate::config::Account::default());
                 }
                 file.profiles.set_settings(name, &now)?;
             }
+            file.graph_version = view.graph_version;
+            file.redirect_page = view.redirect_page;
+            file.port = view.port;
             Ok(out)
         })
     }

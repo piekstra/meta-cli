@@ -292,12 +292,13 @@ fn pre_profiles_path(store: &ConfigStore) -> Result<PathBuf, CliError> {
     Ok(path.with_file_name(name))
 }
 
-/// Keep a copy of the config, once, before the first write that takes the
-/// account settings meta 0.1 wrote off its top level, so going back to 0.1
+/// Keep a copy of the config before a write that takes the account settings meta 0.1 wrote off its top level, so going back to 0.1
 /// is a copy back (README: Rolling back). Only 0.1 writes them there, so
 /// call it only while `file` has some. The copy is as 0.1 reads it, without
-/// `profiles`: no other account's settings go into it. A copy already there
-/// is never replaced.
+/// `profiles`: no other account's settings go into it. It replaces, whole
+/// or not at all, a copy from an earlier upgrade: after a rollback the file
+/// 0.1 wrote last is the one to go back to. Run again after a write that
+/// failed, it copies the same settings.
 pub fn backup_pre_profiles(store: &ConfigStore, file: &Config) -> Result<(), CliError> {
     let backup = pre_profiles_path(store)?;
     let old = Config {
@@ -305,9 +306,8 @@ pub fn backup_pre_profiles(store: &ConfigStore, file: &Config) -> Result<(), Cli
         ..file.clone()
     };
     let text = serde_json::to_string_pretty(&old).map_err(|e| CliError::Other(format!("encoding the config: {e}")))?;
-    match pk_cli_core::private_file::write(&backup, text.as_bytes(), pk_cli_core::private_file::Replace::Never) {
+    match pk_cli_core::private_file::write(&backup, text.as_bytes(), pk_cli_core::private_file::Replace::Always) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(CliError::Other(format!(
             "keeping a copy of the config at {} before moving its settings: {e}",
             backup.display()
