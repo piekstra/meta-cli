@@ -765,7 +765,10 @@ fn without_hosting_threads_needs_a_video_url_and_says_how_to_set_one() {
     assert_eq!(code, 2, "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("--video-url"), "{v}");
     assert!(
-        v["error"]["remedy"].as_str().unwrap().contains("meta hosting set-r2"),
+        v["error"]["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("meta --profile work hosting set-r2"),
         "{v}"
     );
     assert!(env.server.requests().is_empty());

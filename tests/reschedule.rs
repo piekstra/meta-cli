@@ -204,3 +204,25 @@ fn a_block_ends_it() {
         assert_eq!(env.server.requests().len(), 3);
     }
 }
+
+#[test]
+fn without_a_profile_it_is_refused_before_any_request() {
+    let env = scheduled(3600);
+    for flags in [&["--force"][..], &["--dry-run"]] {
+        let out = env
+            .bare_cmd()
+            .args(["posts", "reschedule", VIDEO, "--at", &ahead(7 * DAY), "-p", "facebook"])
+            .args(flags)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("--profile <NAME>") && msg.contains("profiles: work"),
+            "{v}"
+        );
+    }
+    assert!(env.server.requests().is_empty(), "nothing reached Meta");
+}

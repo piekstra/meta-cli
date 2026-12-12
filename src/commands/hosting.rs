@@ -20,7 +20,7 @@ use crate::cli::{HostingCmd, HostingStatusArgs, SetR2Args};
 use crate::config::{self, R2Settings};
 use crate::r2::{self, Bucket};
 use crate::store::{self, R2Credentials};
-use crate::BIN;
+use crate::CMD;
 
 pub fn run(ctx: &Ctx, cmd: &HostingCmd) -> Result<(), CliError> {
     match cmd {
@@ -33,7 +33,7 @@ pub fn run(ctx: &Ctx, cmd: &HostingCmd) -> Result<(), CliError> {
 /// The command that stores the bucket, for remedies.
 pub fn set_r2_hint() -> String {
     format!(
-        "`{BIN} hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> \
+        "`{CMD} hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> \
          --stdin` with the secret access key on standard input (README: Video hosting for Threads)"
     )
 }
@@ -72,8 +72,53 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
                 .into(),
         ));
     }
-    let mut cfg = ctx.config()?;
-    let old = cfg.r2.clone();
+    // Checked before the secret is read or stored, and again on the settings
+    // as they are when they are written.
+    merged(a, ctx.config()?.r2.as_ref())?;
+    // clap keeps the two together; a half is refused here too, never dropped.
+    let creds = match (&a.access_key_id, a.stdin) {
+        (Some(id), true) => Some(R2Credentials {
+            access_key_id: check_access_key_id(id)?,
+            secret_access_key: read_secret()?.expose().to_string(),
+        }),
+        (None, false) => None,
+        _ => {
+            return Err(CliError::Usage(
+                "--access-key-id and --stdin go together: the id as the flag, the secret on standard input".into(),
+            ))
+        }
+    };
+    let store = ctx.store()?;
+    let record = |cfg: &mut config::Config| {
+        cfg.r2 = Some(merged(a, cfg.r2.as_ref())?);
+        Ok(cfg.clone())
+    };
+    let cfg = match &creds {
+        Some(c) => {
+            let put = || store.set_r2(c);
+            super::record::store_and_record(ctx, &store, &ctx.lock()?, store::R2, false, put, record)?
+        }
+        None => ctx.update_config(record)?,
+    };
+    let stored = store.has(store::R2)?;
+    let v = settings_json(&cfg, stored);
+    let mut v = strip_nulls(v);
+    v["token_stored"] = creds.is_some().into();
+    output::emit(ctx.json(), "hosting-set-r2", v, |v| {
+        println!("{}", place(v));
+        if v["token_stored"] == true {
+            println!("Its API token is in the Keychain vault.");
+        } else if v["credentials_stored"] != true {
+            println!(
+                "Its API token is not stored yet: --access-key-id <ID> --stdin, with the secret on standard input."
+            );
+        }
+    });
+    Ok(())
+}
+
+/// The bucket's settings: each value given, else the one stored.
+fn merged(a: &SetR2Args, old: Option<&R2Settings>) -> Result<R2Settings, CliError> {
     // The value given, else the one stored, checked either way.
     fn pick(
         new: &Option<String>,
@@ -84,20 +129,16 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
     }
     let account_id = pick(
         &a.account_id,
-        old.as_ref().map(|o| o.account_id.as_str()),
+        old.map(|o| o.account_id.as_str()),
         config::check_r2_account_id,
     )?;
-    let bucket = pick(
-        &a.bucket,
-        old.as_ref().map(|o| o.bucket.as_str()),
-        config::check_r2_bucket,
-    )?;
+    let bucket = pick(&a.bucket, old.map(|o| o.bucket.as_str()), config::check_r2_bucket)?;
     let public_url = if a.no_public_url {
         None
     } else {
         pick(
             &a.public_url,
-            old.as_ref().and_then(R2Settings::public_address),
+            old.and_then(R2Settings::public_address),
             config::check_r2_public_url,
         )?
     };
@@ -115,44 +156,11 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
                 .with_remedy(set_r2_hint()),
         );
     };
-    // clap keeps the two together; a half is refused here too, never dropped.
-    let creds = match (&a.access_key_id, a.stdin) {
-        (Some(id), true) => Some(R2Credentials {
-            access_key_id: check_access_key_id(id)?,
-            secret_access_key: read_secret()?.expose().to_string(),
-        }),
-        (None, false) => None,
-        _ => {
-            return Err(CliError::Usage(
-                "--access-key-id and --stdin go together: the id as the flag, the secret on standard input".into(),
-            ))
-        }
-    };
-    let store = ctx.store()?;
-    if let Some(c) = &creds {
-        store.set_r2(c)?;
-    }
-    cfg.r2 = Some(R2Settings {
+    Ok(R2Settings {
         account_id,
         bucket,
         public_url,
-    });
-    ctx.save_config(&cfg)?;
-    let stored = store.has(store::R2)?;
-    let v = settings_json(&cfg, stored);
-    let mut v = strip_nulls(v);
-    v["token_stored"] = creds.is_some().into();
-    output::emit(ctx.json(), "hosting-set-r2", v, |v| {
-        println!("{}", place(v));
-        if v["token_stored"] == true {
-            println!("Its API token is in the Keychain vault.");
-        } else if v["credentials_stored"] != true {
-            println!(
-                "Its API token is not stored yet: --access-key-id <ID> --stdin, with the secret on standard input."
-            );
-        }
-    });
-    Ok(())
+    })
 }
 
 /// The fields `set-r2` and `status` share.
@@ -204,7 +212,7 @@ fn status(ctx: &Ctx, a: &HostingStatusArgs) -> Result<(), CliError> {
         println!("{}", place(v));
         println!("Cloudflare account: {}.", v["account_id"].as_str().unwrap_or("-"));
         if v["credentials_stored"] != true {
-            println!("Its API token is not stored: `{BIN} hosting set-r2 --access-key-id <ID> --stdin`.");
+            println!("Its API token is not stored: `{CMD} hosting set-r2 --access-key-id <ID> --stdin`.");
         }
         match v["valid"].as_bool() {
             Some(false) => println!("Check failed: {}", v["error"]["message"].as_str().unwrap_or("-")),
@@ -310,16 +318,14 @@ pub fn no_token() -> CliError {
     CliError::Auth("the R2 API token is not stored".into())
         .because(Reason::NoCredential)
         .with_remedy(format!(
-            "`{BIN} hosting set-r2 --access-key-id <ACCESS_KEY_ID> --stdin` with the secret access key on \
+            "`{CMD} hosting set-r2 --access-key-id <ACCESS_KEY_ID> --stdin` with the secret access key on \
              standard input"
         ))
 }
 
 fn unset(ctx: &Ctx) -> Result<(), CliError> {
-    let mut cfg = ctx.config()?;
-    let had = cfg.r2.take().is_some();
     let deleted = ctx.store()?.delete(store::R2)?;
-    ctx.save_config(&cfg)?;
+    let had = ctx.update_config(|cfg| Ok(cfg.r2.take().is_some()))?;
     output::emit(
         ctx.json(),
         "hosting-unset",

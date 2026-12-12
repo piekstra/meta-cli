@@ -24,15 +24,16 @@ use pk_cli_http::BlockingTransport;
 use pk_cli_secrets::Secret;
 use serde_json::{json, Map, Value};
 
+use super::record::store_and_record;
 use super::setup::strip_nulls;
 use super::sources::Signed;
 use super::{Ctx, Hosts};
 use crate::app::{self, FACEBOOK_SCOPES, THREADS_SCOPES};
 use crate::cli::{AuthCmd, LoginArgs, LogoutArgs, Service, SetAppArgs, StatusArgs};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::graph::{self, Api, Which};
 use crate::store::{self, FacebookSession, Store, ThreadsSession};
-use crate::{now, time, BIN};
+use crate::{now, time, BIN, CMD};
 
 pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
     match cmd {
@@ -61,6 +62,18 @@ struct Run<'a> {
     cfg: Config,
 }
 
+impl Run<'_> {
+    /// Store a sign-in and record its accounts, or neither.
+    fn keep(
+        &self,
+        name: &str,
+        put: impl FnOnce() -> Result<(), CliError>,
+        record: impl FnOnce(&mut Config) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        store_and_record(self.ctx, &self.store, &self.lock, name, true, put, record)
+    }
+}
+
 fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
     if a.timeout == 0 || a.timeout > 60 {
         return Err(CliError::Usage("--timeout is 1 to 60 minutes".into()));
@@ -81,7 +94,7 @@ fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
         if id.is_none() {
             return Err(
                 CliError::Usage(format!("the {} app id is not set", service_name(*s))).with_remedy(format!(
-                    "`{BIN} auth set-app{flag} --app-id <ID> --stdin` (`{BIN} registration` says where)"
+                    "`{CMD} auth set-app{flag} --app-id <ID> --stdin` (`{BIN} registration` says where)"
                 )),
             );
         }
@@ -115,7 +128,7 @@ fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
                     let again = if graph::is_blocked(&e) {
                         String::new()
                     } else {
-                        format!(" `{BIN} auth login --only threads` tries it again.")
+                        format!(" `{CMD} auth login --only threads` tries it again.")
                     };
                     ctx.note(format!("The Facebook sign-in is stored; Threads failed.{again}"));
                 }
@@ -173,7 +186,7 @@ impl Run<'_> {
             ))
             .because(Reason::NoCredential)
             .with_remedy(format!(
-                "`{BIN} auth set-app{flag} --stdin` with the secret on standard input"
+                "`{CMD} auth set-app{flag} --stdin` with the secret on standard input"
             ))
         })
     }
@@ -294,13 +307,15 @@ impl Run<'_> {
             scopes: granted.clone(),
             obtained_at: t,
         };
-        self.lock.store_signin(|| self.store.set_facebook(&session))?;
-        let mut cfg = self.ctx.config()?;
-        cfg.page_id = Some(page_id.clone());
-        cfg.page_name = Some(page_name.clone());
-        cfg.ig_user_id = ig_id.clone();
-        cfg.ig_username = ig_username.clone();
-        self.ctx.save_config(&cfg)?;
+        let put = || self.store.set_facebook(&session);
+        self.keep(store::FACEBOOK, put, |cfg| {
+            same_app(&self.cfg.app_id, &cfg.app_id)?;
+            cfg.page_id = Some(page_id.clone());
+            cfg.page_name = Some(page_name.clone());
+            cfg.ig_user_id = ig_id.clone();
+            cfg.ig_username = ig_username.clone();
+            Ok(())
+        })?;
 
         let missing: Vec<&str> = FACEBOOK_SCOPES
             .iter()
@@ -309,7 +324,7 @@ impl Run<'_> {
             .collect();
         if !missing.is_empty() {
             self.ctx.note(format!(
-                "warning: not granted: {}. The commands that need them will fail until `{BIN} auth login --only facebook` allows them.",
+                "warning: not granted: {}. The commands that need them will fail until `{CMD} auth login --only facebook` allows them.",
                 missing.join(", ")
             ));
         }
@@ -391,17 +406,30 @@ impl Run<'_> {
             scopes: Vec::new(),
             obtained_at: t,
         };
-        self.lock.store_signin(|| self.store.set_threads(&session))?;
-        let mut cfg = self.ctx.config()?;
-        cfg.threads_user_id = Some(user_id.clone());
-        cfg.threads_username = username.clone();
-        self.ctx.save_config(&cfg)?;
+        let put = || self.store.set_threads(&session);
+        self.keep(store::THREADS, put, |cfg| {
+            same_app(&self.cfg.threads_app_id, &cfg.threads_app_id)?;
+            cfg.threads_user_id = Some(user_id.clone());
+            cfg.threads_username = username.clone();
+            Ok(())
+        })?;
         Ok(strip_nulls(json!({
             "user_id": user_id,
             "username": username,
             "expires_at": session.expires_at.map(time::from_unix),
         })))
     }
+}
+
+/// Refuse to record a sign-in made through an app the profile no longer uses.
+fn same_app(used: &Option<String>, now: &Option<String>) -> Result<(), CliError> {
+    if used == now {
+        return Ok(());
+    }
+    Err(
+        CliError::Other("the profile's app id was changed by another command during the sign-in".into())
+            .with_remedy(format!("`{CMD} auth login` again, through the new app")),
+    )
 }
 
 /// The Page to act on: the one `wanted` names (id, or name in any case),
@@ -422,7 +450,7 @@ fn choose_page<'a>(pages: &'a [Value], wanted: Option<&str>) -> Result<&'a Value
     };
     if pages.is_empty() {
         return Err(CliError::NotFound("the sign-in reaches no Facebook Page".into()).with_remedy(format!(
-            "choose the Page on Facebook's consent page (`{BIN} auth login --only facebook`); the Facebook user needs full control of it"
+            "choose the Page on Facebook's consent page (`{CMD} auth login --only facebook`); the Facebook user needs full control of it"
         )));
     }
     if let Some(w) = wanted {
@@ -497,7 +525,7 @@ fn token_refused(resp: &HttpResponse, v: &Value, who: &str) -> CliError {
     CliError::Auth(format!("{who} refused the sign-in ({}): {msg}", resp.status))
         .because(Reason::CredentialRefused)
         .with_remedy(format!(
-            "check the app id, its secret and the redirect URI (`{BIN} registration`), then `{BIN} auth login` again"
+            "check the app id, its secret and the redirect URI (`{BIN} registration`), then `{CMD} auth login` again"
         ))
 }
 
@@ -633,19 +661,13 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
     let th = a.only.is_none_or(|s| s == Service::Threads);
     let facebook_deleted = fb && lock.forget(|| store.delete(store::FACEBOOK))?;
     let threads_deleted = th && lock.forget(|| store.delete(store::THREADS))?;
-    let cleared = if a.forget { lock.forget(|| store.clear())? } else { 0 };
-    let mut cfg = ctx.config()?;
-    if fb {
-        cfg.page_id = None;
-        cfg.page_name = None;
-        cfg.ig_user_id = None;
-        cfg.ig_username = None;
+    let cleared = if a.forget { lock.forget(|| store.forget())? } else { 0 };
+    forget_accounts(ctx, &store, fb, th)?;
+    if a.forget && ctx.adopted {
+        // The copy for a rollback names the same accounts.
+        config::remove_pre_profiles(&ctx.store_cfg)?;
     }
-    if th {
-        cfg.threads_user_id = None;
-        cfg.threads_username = None;
-    }
-    ctx.save_config(&cfg)?;
+    let key_removed = a.forget && clear_if_last(ctx, &store)?;
     output::emit(
         ctx.json(),
         "auth-logout",
@@ -654,6 +676,7 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
             "threads_deleted": threads_deleted,
             "forgot": a.forget,
             "entries_cleared": cleared,
+            "key_removed": key_removed,
         }),
         |_| {
             let said = |done: bool, what: &str| {
@@ -670,31 +693,79 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
                 println!("{}", said(threads_deleted, "Threads"));
             }
             if a.forget {
-                println!("The app secrets, the R2 token and the vault's key are removed too.");
+                println!("The profile's app secrets and R2 token are removed too.");
+                if key_removed {
+                    println!("Nothing is left in the vault now, so its key is removed as well.");
+                }
             }
         },
     );
     Ok(())
 }
 
+/// Forget the accounts of the sign-ins a logout removed, each only while its
+/// sign-in is still gone: one stored again since (another `auth login`)
+/// keeps the accounts it recorded. Looking reads no key.
+fn forget_accounts(ctx: &Ctx, store: &Store, fb: bool, th: bool) -> Result<(), CliError> {
+    ctx.update_config(|cfg| {
+        if fb && !store.has(store::FACEBOOK)? {
+            cfg.page_id = None;
+            cfg.page_name = None;
+            cfg.ig_user_id = None;
+            cfg.ig_username = None;
+        }
+        if th && !store.has(store::THREADS)? {
+            cfg.threads_user_id = None;
+            cfg.threads_username = None;
+        }
+        Ok(())
+    })
+}
+
+/// Remove the vault's key once no entry at all is left in the vault; whether
+/// it did. Any file there counts, whoever's it is
+/// (`Vault::clear_if_empty`), so a note says where the files are when no
+/// profile uses them.
+fn clear_if_last(ctx: &Ctx, store: &Store) -> Result<bool, CliError> {
+    let removed = store.vault().clear_if_empty()?;
+    if !removed && !super::profiles::anything_kept(&ctx.config_file()?, store.vault())? {
+        ctx.note(format!(
+            "note: the vault keeps its key, as files that no profile uses are still in {}; with nothing there \
+             you need, remove them and run this again",
+            store.vault().dir().display()
+        ));
+    }
+    Ok(removed)
+}
+
 fn set_app(ctx: &Ctx, a: &SetAppArgs) -> Result<(), CliError> {
     if a.app_id.is_none() && !a.stdin {
         return Err(CliError::Usage("give --app-id, --stdin (the secret), or both".into()));
     }
-    let mut cfg = ctx.config()?;
+    // Checked before the secret is read or stored.
     if let Some(id) = &a.app_id {
-        cfg.set(if a.threads { "threads_app_id" } else { "app_id" }, id)?;
+        config::check_app_id(id.trim())?;
     }
     let secret = if a.stdin { Some(read_secret()?) } else { None };
-    if let Some(sec) = &secret {
-        let name = if a.threads {
-            store::THREADS_APP_SECRET
-        } else {
-            store::APP_SECRET
-        };
-        ctx.store()?.set_secret(name, sec)?;
-    }
-    ctx.save_config(&cfg)?;
+    let record = |cfg: &mut Config| {
+        if let Some(id) = &a.app_id {
+            cfg.set(if a.threads { "threads_app_id" } else { "app_id" }, id)?;
+        }
+        Ok(cfg.clone())
+    };
+    let cfg = match &secret {
+        Some(sec) => {
+            let name = if a.threads {
+                store::THREADS_APP_SECRET
+            } else {
+                store::APP_SECRET
+            };
+            let store = ctx.store()?;
+            let put = || store.set_secret(name, sec);
+            store_and_record(ctx, &store, &ctx.lock()?, name, false, put, record)?
+        }
+        None => ctx.update_config(record)?,
+    };
     let id = if a.threads { &cfg.threads_app_id } else { &cfg.app_id };
     output::emit(
         ctx.json(),
@@ -741,6 +812,90 @@ fn read_secret() -> Result<Secret, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_ctx;
+    use pk_cli_auth::vault::{MemoryKeys, Vault};
+    use pk_cli_config::profile::ProfileName;
+
+    /// A config with profiles `work` and `home` in a directory of the
+    /// test's own, a run as `work`, and its store.
+    fn two_profiles(name: &str) -> (std::path::PathBuf, Ctx, Store) {
+        let dir = std::env::temp_dir().join(format!("meta-auth-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = test_ctx(&dir, "work");
+        ctx.store_cfg
+            .update(|c: &mut Config| {
+                c.profiles.add(ProfileName::parse("work")?);
+                Ok(c.profiles.add(ProfileName::parse("home")?))
+            })
+            .unwrap();
+        let store = Store::with_vault(Vault::new(MemoryKeys::new(), dir.join("vault"))).for_profile(Some("work"));
+        (dir, ctx, store)
+    }
+
+    /// Another `auth login` stores a sign-in between a logout's delete and
+    /// its config write: the accounts it recorded stay.
+    #[test]
+    fn a_logout_keeps_the_accounts_of_a_sign_in_stored_since() {
+        let (dir, ctx, store) = two_profiles("since");
+        ctx.update_config(|c| {
+            c.page_id = Some("100000000000001".into());
+            c.threads_user_id = Some("100000000000002".into());
+            Ok(())
+        })
+        .unwrap();
+        store.set_secret(store::FACEBOOK, &Secret::new("synthetic")).unwrap();
+        forget_accounts(&ctx, &store, true, true).unwrap();
+        let cfg = ctx.config().unwrap();
+        assert_eq!(cfg.page_id.as_deref(), Some("100000000000001"));
+        assert_eq!(cfg.threads_user_id, None, "its sign-in is gone");
+        store.delete(store::FACEBOOK).unwrap();
+        forget_accounts(&ctx, &store, true, true).unwrap();
+        assert_eq!(ctx.config().unwrap().page_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The key goes only with the last entry: another profile's keeps it, and
+    /// so does one nobody points to.
+    #[test]
+    fn a_logout_clears_the_vault_only_when_nothing_is_left() {
+        let (dir, ctx, store) = two_profiles("clear");
+        for other in ["home", "job"] {
+            // `job` is no profile: a rename moved its entry and did not commit.
+            let other = store.clone().for_profile(Some(other));
+            other.set_secret(store::THREADS, &Secret::new("synthetic")).unwrap();
+            assert!(!clear_if_last(&ctx, &store).unwrap());
+            assert_eq!(other.secret(store::THREADS).unwrap().unwrap().expose(), "synthetic");
+            other.delete(store::THREADS).unwrap();
+        }
+        assert!(clear_if_last(&ctx, &store).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another profile's sign-in stored while a logout clears still reads:
+    /// it keeps the key, or is sealed with a new one.
+    #[test]
+    fn a_sign_in_stored_during_a_clear_still_reads() {
+        let (dir, ctx, store) = two_profiles("race");
+        let home = store.clone().for_profile(Some("home"));
+        for _ in 0..20 {
+            std::thread::scope(|s| {
+                s.spawn(|| home.set_secret(store::THREADS, &Secret::new("synthetic")).unwrap());
+                s.spawn(|| clear_if_last(&ctx, &store).unwrap());
+            });
+            assert_eq!(home.secret(store::THREADS).unwrap().unwrap().expose(), "synthetic");
+            home.delete(store::THREADS).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sign_in_through_an_app_since_replaced_is_refused() {
+        let id = |s: &str| Some(s.to_string());
+        assert!(same_app(&id("1"), &id("1")).is_ok());
+        assert!(same_app(&id("1"), &id("2")).is_err());
+        assert!(same_app(&id("1"), &None).is_err());
+    }
 
     fn pages() -> Vec<Value> {
         vec![

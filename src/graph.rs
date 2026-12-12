@@ -14,7 +14,7 @@ use pk_cli_core::transport::{percent_encode, HttpRequest, HttpResponse, Transpor
 use pk_cli_core::{block_on, CliError, Reason};
 use serde_json::Value;
 
-use crate::{app, now, sigv4, BIN};
+use crate::{app, now, sigv4, BIN, CMD};
 
 /// How many times one request is tried on a transient answer.
 const ATTEMPTS: u32 = 3;
@@ -315,7 +315,7 @@ pub fn error_from(which: Which, status: u16, v: &Value) -> CliError {
     if says_blocked(v) {
         return access_blocked(&what);
     }
-    let login = format!("`{BIN} auth login`");
+    let login = format!("`{CMD} auth login`");
     match code.unwrap_or(0) {
         // An expired, revoked or changed token, or a session the user ended.
         190 | 102 => CliError::Auth(what)
@@ -334,7 +334,7 @@ pub fn error_from(which: Which, status: u16, v: &Value) -> CliError {
         _ if status == 404 => CliError::NotFound(what),
         _ if status == 401 => CliError::Auth(what)
             .because(Reason::CredentialRefused)
-            .with_remedy(format!("`{BIN} auth login`")),
+            .with_remedy(format!("`{CMD} auth login`")),
         100 | 9004 | 9007 | 2207001..=2207999 | 368 => CliError::Upstream(what).because(REFUSED),
         _ if status == 400 => CliError::Upstream(what).because(Reason::BadRequest),
         _ => CliError::Upstream(what),

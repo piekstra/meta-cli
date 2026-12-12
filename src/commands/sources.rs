@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::graph::{self, Api, Which};
 use crate::platform::Platform;
 use crate::store::{self, FacebookSession, Store, ThreadsSession};
-use crate::{now, BIN};
+use crate::{now, BIN, CMD};
 
 /// A Threads token is renewed once fewer than this many seconds are left
 /// (Threads renews one only after it is a day old, and lets it live 60 days).
@@ -66,7 +66,7 @@ impl Signed {
     pub fn not_signed_in(&self) -> CliError {
         CliError::Auth("meta is not signed in".into())
             .because(Reason::NoCredential)
-            .with_remedy(format!("`{BIN} auth login`"))
+            .with_remedy(format!("`{CMD} auth login`"))
     }
 
     fn need(&self, p: Platform) -> Result<(), CliError> {
@@ -78,7 +78,7 @@ impl Signed {
             let only = if p == Platform::Threads { "threads" } else { "facebook" };
             return Err(CliError::Auth(format!("meta is not signed in to {}", p.title()))
                 .because(Reason::NoCredential)
-                .with_remedy(format!("`{BIN} auth login --only {only}`")));
+                .with_remedy(format!("`{CMD} auth login --only {only}`")));
         }
         Ok(())
     }
@@ -120,7 +120,7 @@ impl Signed {
                 s.page_name
             ))
             .with_remedy(format!(
-                "link one in the Page's settings (Linked accounts), then `{BIN} auth login --only facebook`"
+                "link one in the Page's settings (Linked accounts), then `{CMD} auth login --only facebook`"
             ))
         })
     }
@@ -135,7 +135,7 @@ impl Signed {
         if s.expires_at.is_some_and(|at| at <= now()) {
             return Err(CliError::Auth("the Threads sign-in has expired".into())
                 .because(Reason::CredentialRefused)
-                .with_remedy(format!("`{BIN} auth login --only threads`")));
+                .with_remedy(format!("`{CMD} auth login --only threads`")));
         }
         let api = Api::new(
             &self.transport,
@@ -153,7 +153,7 @@ impl Signed {
                 self.store.threads()?.ok_or_else(|| {
                     CliError::Auth("the Threads sign-in was removed".into())
                         .because(Reason::NoCredential)
-                        .with_remedy(format!("`{BIN} auth login --only threads`"))
+                        .with_remedy(format!("`{CMD} auth login --only threads`"))
                 })
             },
             |latest| due(latest, now()),
@@ -192,7 +192,7 @@ fn not_renewed(resp: &HttpResponse) -> CliError {
     }
     CliError::Auth(format!("Threads did not renew the sign-in: {}", e.message()))
         .because(Reason::CredentialRefused)
-        .with_remedy(format!("`{BIN} auth login --only threads`"))
+        .with_remedy(format!("`{CMD} auth login --only threads`"))
 }
 
 /// Whether a Threads token should be renewed now: a day old at least, and
@@ -218,6 +218,33 @@ mod tests {
             scopes: vec![],
             obtained_at: obtained,
         }
+    }
+
+    /// A command still running when its profile is renamed or removed stores
+    /// nothing under the old name: the renewal finds the sign-in gone.
+    #[test]
+    fn a_renewal_never_brings_back_a_sign_in_that_is_gone() {
+        use pk_cli_auth::vault::{MemoryKeys, Vault};
+        let dir = std::env::temp_dir().join(format!("meta-renew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::with_vault(Vault::new(MemoryKeys::new(), dir.join("vault"))).for_profile(Some("work"));
+        let mut old = s(1, Some(now() + 3600));
+        assert!(due(&old, now()));
+        old.access_token = "synthetic-old".into();
+        store.set_threads(&old).unwrap();
+        let ctx = super::super::test_ctx(&dir, "work");
+        let signed = Signed {
+            transport: BlockingTransport::new().unwrap(),
+            store: store.clone(),
+            lock: RefreshLock::at(dir.join("token-refresh.lock")),
+            cfg: Config::default(),
+            hosts: ctx.hosts(&Config::default()),
+        };
+        store.vault().rename_profile("work", "job").unwrap();
+        assert_eq!(signed.renew_threads().unwrap_err().reason(), Some(Reason::NoCredential));
+        assert_eq!(store.vault().names().unwrap(), vec!["job/threads-session"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

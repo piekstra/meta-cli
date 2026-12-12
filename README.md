@@ -23,6 +23,68 @@ meta --version
 
 `meta self-update` installs the latest release once there is one.
 
+## Profiles
+
+Every command that touches an account takes `--profile <NAME>`. A profile is
+one account: a Facebook Page with its Instagram account, a Threads profile,
+the apps they sign in through and the R2 bucket for Threads videos. There is
+no default profile, no environment variable and no config value that picks
+one, and a lone profile is never picked: without `--profile` such a command
+exits 2 and lists the profiles there are.
+
+```sh
+meta profiles list                  # the names; needs no --profile
+meta profiles add work              # then set the apps and sign in as below
+meta profiles rename work studio    # moves its sign-ins and settings
+meta profiles remove studio         # with its sign-ins; asks first (--force)
+meta --profile work posts list
+```
+
+`--help`, `--version`, `info`, `profiles`, `completions`, `self-update` and
+`config path` need no profile. `auth key` needs one, though every profile
+shares the vault's key: it reads a credential. `registration` and `config show` take one
+optionally (with it they show that profile's settings), as do `config set`
+and `config unset` for this machine's keys (`graph_version`, `redirect_page`,
+`port`). The Page or account a command reads within a profile stays a flag:
+`--platform`, and `page` in the profile's settings.
+
+A profile's secrets are vault entries under its name (`<profile>/…`), all
+under the vault's one Keychain item, so adding a profile asks the Keychain
+for nothing new.
+
+### Upgrading from meta 0.1
+
+meta 0.1 kept one sign-in and no profiles. Name it once, after installing:
+
+```sh
+meta profiles adopt <NAME>                 # nothing moves; no Keychain prompt
+meta --profile <NAME> auth status --check  # check it
+```
+
+The adopted profile reads the old vault entries where they are, and the old
+account settings at the top of the config until its first change moves them
+under its name. Then pass `--profile <NAME>` everywhere meta is called.
+
+### Rolling back to 0.1
+
+meta 0.1 reads the account settings (app ids, Page, Instagram and Threads
+ids, R2 bucket) at the top of `~/.config/meta/config.json`. Adopting changes
+none of that, but the adopted profile's first config write moves them under
+its name; just before that write meta copies the file to
+`config.json.pre-profiles` (one copy, replaced only when a later upgrade from
+0.1 moves settings again; `auth logout --forget`
+and `profiles remove` of that profile delete it, since it names the account). The vault entries are
+not moved at any point. To go back to 0.1:
+
+```sh
+cp ~/.config/meta/config.json.pre-profiles ~/.config/meta/config.json
+```
+
+then install 0.1. Settings changed since the copy are lost and need setting
+again (`meta config set …`, `meta auth login`). Without a copy (no write since
+adopting) the file still works with 0.1 as it is. A profile added since
+keeps its entries under `<name>/…`, which 0.1 does not read.
+
 ## Before the first sign-in: the owner's steps
 
 Meta's accounts and the developer app are made by their owner; `meta` cannot
@@ -61,18 +123,19 @@ address and permission list.
    Invites).
 10. **Leave the app in Development mode.** It acts only on accounts its owner
     holds a role on, which needs no App Review and no business verification.
-11. **Give meta the app**: from App settings > Basic,
+11. **Give meta the app**: `meta profiles add <NAME>` once, then from App
+    settings > Basic,
 
     ```sh
-    meta auth set-app --app-id <APP_ID> --stdin                    # the App Secret on standard input
-    meta auth set-app --threads --app-id <THREADS_APP_ID> --stdin  # the Threads app secret
+    meta --profile <NAME> auth set-app --app-id <APP_ID> --stdin                    # the App Secret on standard input
+    meta --profile <NAME> auth set-app --threads --app-id <THREADS_APP_ID> --stdin  # the Threads app secret
     ```
 
     A secret is never an argument: pipe it from a password manager, for
-    example `op read op://Private/Meta/secret | meta auth set-app --stdin`.
-12. **Sign in**: `meta auth login` opens Facebook's consent page, then
+    example `op read op://Private/Meta/secret | meta --profile <NAME> auth set-app --stdin`.
+12. **Sign in**: `meta --profile <NAME> auth login` opens Facebook's consent page, then
     Threads'. Choose the Page and the Instagram account when Facebook asks.
-    `meta auth status --check` reads each account once to show it works.
+    `meta --profile <NAME> auth status --check` reads each account once to show it works.
 
 ### Video hosting for Threads
 
@@ -111,22 +174,22 @@ charges nothing for a request it refuses.
     argument.
 
     ```sh
-    op read op://Private/R2/secret-access-key | meta hosting set-r2 \
+    op read op://Private/R2/secret-access-key | meta --profile <NAME> hosting set-r2 \
       --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> --stdin
-    meta hosting status --check    # the token, the lifecycle rule and a signed link
+    meta --profile <NAME> hosting status --check    # the token, the lifecycle rule and a signed link
     ```
 
     The account id and the bucket go in the config; the token's key id and
-    secret go in the Keychain vault. `meta hosting status` reads only the
+    secret go in the Keychain vault. `meta --profile <NAME> hosting status` reads only the
     config. `--check` lists the bucket with the token and checks that R2 takes
     a signed link. The token of step 16 cannot read the bucket's settings, so
     `--check` warns that it could not read the lifecycle rules, and does not
     say whether the bucket is public: the dashboard shows both (steps 14 and
-    15). `meta hosting set-r2` takes any part again alone,
-    such as a new token. `meta hosting unset` removes both.
+    15). `meta --profile <NAME> hosting set-r2` takes any part again alone,
+    such as a new token. `meta --profile <NAME> hosting unset` removes both.
 
 A bucket can have a public address instead, its r2.dev address or a custom
-domain: `meta hosting set-r2 --public-url https://pub-<hash>.r2.dev` gives
+domain: `meta --profile <NAME> hosting set-r2 --public-url https://pub-<hash>.r2.dev` gives
 Threads each video's public address, and `--no-public-url` goes back to
 signed links.
 
@@ -156,10 +219,10 @@ Another port needs your own copy of the page:
 ## Posting
 
 ```sh
-meta posts create cabin.mp4 --platform instagram --caption "A winter cabin with its own tune"
-meta posts create cabin.mp4 --platform facebook --caption-file caption.txt --publish-at 2027-01-05T18:00:00-05:00
-meta posts create cabin.mp4 --platform threads --caption "…" --topic-tag "Pixel Art"
-meta posts create cabin.mp4 --platform threads --caption "…" --video-url https://videos.example.com/cabin.mp4
+meta --profile <NAME> posts create cabin.mp4 --platform instagram --caption "A winter cabin with its own tune"
+meta --profile <NAME> posts create cabin.mp4 --platform facebook --caption-file caption.txt --publish-at 2027-01-05T18:00:00-05:00
+meta --profile <NAME> posts create cabin.mp4 --platform threads --caption "…" --topic-tag "Pixel Art"
+meta --profile <NAME> posts create cabin.mp4 --platform threads --caption "…" --video-url https://videos.example.com/cabin.mp4
 ```
 
 Each prints `post-create/v1`: the post's id and address, and `status`
@@ -182,7 +245,7 @@ shows it, in an error either: `hosted` in the output names the object, says
 `access: signed` and whether this run sent the file. A dry run reads no
 Keychain item and sends nothing: it shows the key it would use. With
 `--video-url`, meta uses that address and leaves R2 alone. With neither
-`--video-url` nor R2 set, a Threads post is exit 2, naming `meta hosting
+`--video-url` nor R2 set, a Threads post is exit 2, naming `meta --profile <NAME> hosting
 set-r2`.
 
 What each platform offers, and what must be scheduled on our side:
@@ -196,16 +259,16 @@ What each platform offers, and what must be scheduled on our side:
 | Prepare ahead | `--hold`, then `posts publish <container>` within 24 h | — | `--hold`, then `posts publish <container>` within 24 h |
 | Publishing limit | 50 to 100 per 24 h (Meta's pages disagree) | 30 Reels per 24 h | 250 posts, 1,000 replies per 24 h |
 
-So a calendar of posts runs `meta posts create` from our own scheduler at each
+So a calendar of posts runs `meta --profile <NAME> posts create` from our own scheduler at each
 Instagram and Threads time, and hands Facebook its time with `--publish-at`
 (alias `--schedule`), an RFC 3339 time with its offset.
 
-`meta posts reschedule <ID> --at <TIME> -p facebook` moves a scheduled
+`meta --profile <NAME> posts reschedule <ID> --at <TIME> -p facebook` moves a scheduled
 Facebook post. It reads the post first, refuses one that is already published
 or due within two minutes, and a time outside Facebook's window, asks unless `--force`, and reads the new
 time back. `--dry-run` only reads.
 
-`meta posts delete <ID> -p facebook` (alias `cancel`) takes back a scheduled
+`meta --profile <NAME> posts delete <ID> -p facebook` (alias `cancel`) takes back a scheduled
 Facebook post, by the id `posts create` printed. It reads the post first,
 refuses one that is already published, or due within two minutes, unless
 `--published` is given, asks unless `--force`, and reads the post again to confirm it is gone. `--dry-run`
@@ -218,12 +281,12 @@ create` refuses it.
 ## Reading and answering
 
 ```sh
-meta posts list                       # every signed-in platform, newest first, with counts
-meta posts list -p ig --since 2027-01-01
-meta comments unanswered              # comments by others with no reply of ours after them
-meta comments list <POST_ID> -p fb
-meta comments reply <POST_ID> <COMMENT_ID> "Thank you!" -p threads
-meta accounts list                    # followers, following, posts
+meta --profile <NAME> posts list                       # every signed-in platform, newest first, with counts
+meta --profile <NAME> posts list -p ig --since 2027-01-01
+meta --profile <NAME> comments unanswered              # comments by others with no reply of ours after them
+meta --profile <NAME> comments list <POST_ID> -p fb
+meta --profile <NAME> comments reply <POST_ID> <COMMENT_ID> "Thank you!" -p threads
+meta --profile <NAME> accounts list                    # followers, following, posts
 ```
 
 A comment waits for an answer when someone else wrote it and no reply of ours
@@ -251,7 +314,7 @@ TikTok and YouTube CLIs: `post-list/v1`, `post/v1`, `post-create/v1`,
 | 2 | bad input: a flag, an id, a video or caption a platform would refuse |
 | 3 | sign-in missing, expired or lacking a permission; the R2 token missing or refused; API access blocked by Meta |
 | 4 | no such post or comment |
-| 5 | Meta or R2 refused or failed: a rate limit, a video it could not process, an address that does not serve the video |
+| 5 | Meta or R2 refused or failed: a rate limit, a video it could not process, an address that does not serve the video; or another meta command kept the config's lock for 10 s or the sign-in lock for 75 s (nothing written: run it again) |
 | 6 | a write needs `--force` (no terminal to ask on) |
 
 Meta sometimes blocks API access until the account's owner confirms
@@ -259,15 +322,16 @@ something. Every command that calls Meta is then exit 3 with
 `reason: access_blocked`, and makes no further call to any platform. Open
 Facebook and [Meta's app dashboard](https://developers.facebook.com/apps),
 and confirm what they ask for; signing in again does not lift it. Then
-`meta auth status --check` says whether access is back.
+`meta --profile <NAME> auth status --check` says whether access is back.
 
 ## Other commands
 
-`meta api <METHOD> <PATH>` sends one request to the Graph API with the Page's
+`meta --profile <NAME> api <METHOD> <PATH>` sends one request to the Graph API with the Page's
 token (`--user-token` for the user's, `--threads` for the Threads API). The
 path is relative to the API's versioned root, so the token goes to Meta's host
-only. `meta config show|set|unset` holds the app ids, the Page, the Graph API
-version (`v27.0` by default) and the listener's port. `meta hosting
+only. `meta config show|set|unset` holds the settings: with `--profile
+<NAME>`, that profile's app ids and Page; this machine's Graph API version
+(`v27.0` by default), redirect page and listener port with or without it. `meta --profile <NAME> hosting
 set-r2|status|unset` holds the R2 bucket for Threads videos. `meta info` describes
 the binary for tools that drive it.
 

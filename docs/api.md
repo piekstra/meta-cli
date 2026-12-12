@@ -57,7 +57,7 @@ sends `Retry-After`.
 - Dialog: `https://www.facebook.com/v27.0/dialog/oauth` with `client_id`,
   `redirect_uri`, `state`, `response_type=code`, and `scope`
   comma-separated, or `config_id` for Facebook Login for Business
-  (`meta config set config_id`).
+  (`meta --profile <NAME> config set config_id`).
 - PKCE: cli-common's flow always sends `code_challenge` (S256). Facebook
   Login documents PKCE for its own SDKs; **unverified** that the manual
   flow accepts and checks it. The app secret goes with every exchange

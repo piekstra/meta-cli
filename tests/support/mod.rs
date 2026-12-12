@@ -1066,6 +1066,9 @@ pub fn fetch(method: &str, url: &str) -> (u16, usize) {
     (status, answer.len() - end - 4)
 }
 
+/// The profile every test's `meta` acts on ([`Env::cmd`]).
+pub const PROFILE: &str = "work";
+
 static N: AtomicUsize = AtomicUsize::new(0);
 
 /// One test's world: its own config directory and vault, and its own
@@ -1083,15 +1086,19 @@ impl Env {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let port = login_port();
-        Env {
+        let env = Env {
             dir,
             server: Server::start(),
             port,
-        }
+        };
+        env.bare_cmd().args(["profiles", "add", PROFILE]).assert().success();
+        env
     }
 
     fn envs(&self) -> Vec<(&'static str, String)> {
         vec![
+            // The config's lock is under the home directory.
+            ("HOME", self.dir.join("home").display().to_string()),
             ("XDG_CONFIG_HOME", self.dir.join("config").display().to_string()),
             ("META_KEYCHAIN_SERVICE", "piekstra.meta.hermetic-tests".into()),
             ("META_TEST_ROOT", self.server.root.clone()),
@@ -1099,7 +1106,15 @@ impl Env {
         ]
     }
 
+    /// `meta --profile work` in this test's world.
     pub fn cmd(&self) -> Command {
+        let mut c = self.bare_cmd();
+        c.args(["--profile", PROFILE]);
+        c
+    }
+
+    /// `meta` in this test's world, with no `--profile`.
+    pub fn bare_cmd(&self) -> Command {
         let mut c = command();
         for (k, v) in self.envs() {
             c.env(k, v);
@@ -1180,7 +1195,16 @@ impl Env {
             c.env(k, v);
         }
         let mut child = c
-            .args(["auth", "login", "--no-browser", "--json", "--timeout", "1"])
+            .args([
+                "--profile",
+                PROFILE,
+                "auth",
+                "login",
+                "--no-browser",
+                "--json",
+                "--timeout",
+                "1",
+            ])
             .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

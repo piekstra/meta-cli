@@ -6,11 +6,35 @@
 //! here too, so `auth status` answers without reading the Keychain, and so
 //! is the R2 bucket for Threads videos without its API token, so `hosting
 //! status` does too.
+//!
+//! What belongs to one account is kept per profile, under
+//! `profiles.<name>` ([`Account`]): the apps, the Page, the accounts the
+//! sign-ins reached and the R2 bucket. The Graph API version, the redirect
+//! page and the port are this machine's, at the top level. A config written
+//! before profiles holds the account's settings at the top level too; the
+//! profile that adopts that sign-in (`meta profiles adopt <NAME>`) reads
+//! them there until its first change moves them under its name.
 
+use std::path::PathBuf;
+
+use pk_cli_config::profile::Profiles;
+use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
 
 pub const KEYS: &str = "app_id, threads_app_id, config_id, page, graph_version, redirect_page, port";
+
+/// The keys kept per profile, which `config set` and `config unset` change
+/// only with `--profile`.
+pub const ACCOUNT_KEYS: &[&str] = &[
+    "app_id",
+    "app-id",
+    "threads_app_id",
+    "threads-app-id",
+    "config_id",
+    "config-id",
+    "page",
+];
 
 /// The Graph API version meta was written and tested against.
 pub const DEFAULT_GRAPH_VERSION: &str = "v27.0";
@@ -72,6 +96,45 @@ pub struct Config {
     /// Set by `hosting set-r2`: the R2 bucket a Threads video is put in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r2: Option<R2Settings>,
+
+    /// The profiles, one account each, by name; every account command
+    /// names one with `--profile`. Each one's settings are an [`Account`].
+    #[serde(default, skip_serializing_if = "Profiles::is_empty")]
+    pub profiles: Profiles,
+}
+
+/// One profile's settings: the account fields of [`Config`], under
+/// `profiles.<name>`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ig_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ig_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2: Option<R2Settings>,
+}
+
+impl Account {
+    pub fn is_empty(&self) -> bool {
+        *self == Account::default()
+    }
 }
 
 /// The Cloudflare R2 bucket meta puts each Threads video in, for Threads to
@@ -109,6 +172,38 @@ fn is_s3_endpoint(url: &str) -> bool {
 }
 
 impl Config {
+    /// The account fields at the top level.
+    pub fn account(&self) -> Account {
+        Account {
+            app_id: self.app_id.clone(),
+            threads_app_id: self.threads_app_id.clone(),
+            config_id: self.config_id.clone(),
+            page: self.page.clone(),
+            page_id: self.page_id.clone(),
+            page_name: self.page_name.clone(),
+            ig_user_id: self.ig_user_id.clone(),
+            ig_username: self.ig_username.clone(),
+            threads_user_id: self.threads_user_id.clone(),
+            threads_username: self.threads_username.clone(),
+            r2: self.r2.clone(),
+        }
+    }
+
+    /// Replace the account fields at the top level.
+    pub fn set_account(&mut self, a: Account) {
+        self.app_id = a.app_id;
+        self.threads_app_id = a.threads_app_id;
+        self.config_id = a.config_id;
+        self.page = a.page;
+        self.page_id = a.page_id;
+        self.page_name = a.page_name;
+        self.ig_user_id = a.ig_user_id;
+        self.ig_username = a.ig_username;
+        self.threads_user_id = a.threads_user_id;
+        self.threads_username = a.threads_username;
+        self.r2 = a.r2;
+    }
+
     pub fn graph_version(&self) -> &str {
         self.graph_version.as_deref().unwrap_or(DEFAULT_GRAPH_VERSION)
     }
@@ -182,6 +277,53 @@ impl Config {
             _ => return Err(CliError::Usage(format!("unknown key `{key}` (keys: {KEYS})"))),
         }
         Ok(())
+    }
+}
+
+/// The suffix of the copy [`backup_pre_profiles`] keeps:
+/// `config.json.pre-profiles`.
+pub const PRE_PROFILES_SUFFIX: &str = ".pre-profiles";
+
+/// Where that copy is.
+fn pre_profiles_path(store: &ConfigStore) -> Result<PathBuf, CliError> {
+    let path = store.path()?;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(PRE_PROFILES_SUFFIX);
+    Ok(path.with_file_name(name))
+}
+
+/// Keep a copy of the config before a write that takes the account settings meta 0.1 wrote off its top level, so going back to 0.1
+/// is a copy back (README: Rolling back). Only 0.1 writes them there, so
+/// call it only while `file` has some. The copy is as 0.1 reads it, without
+/// `profiles`: no other account's settings go into it. It replaces, whole
+/// or not at all, a copy from an earlier upgrade: after a rollback the file
+/// 0.1 wrote last is the one to go back to. Run again after a write that
+/// failed, it copies the same settings.
+pub fn backup_pre_profiles(store: &ConfigStore, file: &Config) -> Result<(), CliError> {
+    let backup = pre_profiles_path(store)?;
+    let old = Config {
+        profiles: Profiles::new(),
+        ..file.clone()
+    };
+    let text = serde_json::to_string_pretty(&old).map_err(|e| CliError::Other(format!("encoding the config: {e}")))?;
+    match pk_cli_core::private_file::write(&backup, text.as_bytes(), pk_cli_core::private_file::Replace::Always) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(CliError::Other(format!(
+            "keeping a copy of the config at {} before moving its settings: {e}",
+            backup.display()
+        ))),
+    }
+}
+
+/// Remove that copy, which names the adopted account, when the account goes.
+/// None there is no error.
+pub fn remove_pre_profiles(store: &ConfigStore) -> Result<(), CliError> {
+    let backup = pre_profiles_path(store)?;
+    match std::fs::remove_file(&backup) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(CliError::Other(format!("removing {}: {e}", backup.display())))
+        }
+        _ => Ok(()),
     }
 }
 

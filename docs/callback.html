@@ -19,7 +19,7 @@
     <main>
       <h1>Finishing the sign-in</h1>
       <p id="status">This page passes Facebook's or Threads' answer to the <code>meta</code> program waiting on this computer, at <code>http://127.0.0.1:53683/callback</code>. It keeps nothing and sends nothing anywhere else.</p>
-      <noscript><p>Passing the answer on needs JavaScript. Turn it on for this page, then run <code>meta auth login</code> again.</p></noscript>
+      <noscript><p>Passing the answer on needs JavaScript. Turn it on for this page, then run <code>meta --profile &lt;NAME&gt; auth login</code> again.</p></noscript>
     </main>
     <script>
       (function () {
@@ -27,7 +27,7 @@
         if (!/[?&](code|error)=/.test(query)) {
           document.getElementById("status").textContent =
             "There is nothing to pass on. This page is the last step of a meta sign-in, " +
-            "which starts with: meta auth login";
+            "which starts with: meta --profile <NAME> auth login";
           return;
         }
         location.replace("http://127.0.0.1:53683/callback" + query);

@@ -9,7 +9,7 @@ use super::{to_json, Ctx};
 use crate::app;
 use crate::dto::Account;
 use crate::platform::Platform;
-use crate::{graph, BIN, REPO};
+use crate::{graph, BIN, CMD, REPO};
 
 pub fn registration(ctx: &Ctx) -> Result<(), CliError> {
     let cfg = ctx.config()?;
@@ -24,30 +24,30 @@ pub fn registration(ctx: &Ctx) -> Result<(), CliError> {
         .map(|s| json!({"permission": s.name, "for": s.for_what}))
         .collect();
     let steps = app::owner_steps(&redirect, port);
-    output::emit(
-        ctx.json(),
-        "registration",
-        json!({
+    let mut v = json!({
             "dashboard": app::DASHBOARD,
             "redirect_uri": redirect,
             "listener": format!("http://127.0.0.1:{port}/callback"),
             "facebook_permissions": fb_scopes,
             "threads_permissions": th_scopes,
-            "app_configured": cfg.app_id.is_some(),
-            "threads_app_configured": cfg.threads_app_id.is_some(),
             "steps": steps,
-        }),
-        |v| {
-            println!("Set up meta's Meta app ({}):", app::DASHBOARD);
-            for (i, s) in v["steps"].as_array().into_iter().flatten().enumerate() {
-                println!("{}. {}", i + 1, s.as_str().unwrap_or(""));
-            }
-            println!("\nPermissions meta asks for at sign-in:");
-            for s in app::FACEBOOK_SCOPES.iter().chain(app::THREADS_SCOPES) {
-                println!("  {}: {}", s.name, s.for_what);
-            }
-        },
-    );
+    });
+    // The apps are a profile's: with --profile, whether that one's are set.
+    if let Some(name) = &ctx.profile {
+        v["profile"] = name.as_str().into();
+        v["app_configured"] = cfg.app_id.is_some().into();
+        v["threads_app_configured"] = cfg.threads_app_id.is_some().into();
+    }
+    output::emit(ctx.json(), "registration", v, |v| {
+        println!("Set up meta's Meta app ({}):", app::DASHBOARD);
+        for (i, s) in v["steps"].as_array().into_iter().flatten().enumerate() {
+            println!("{}. {}", i + 1, s.as_str().unwrap_or(""));
+        }
+        println!("\nPermissions meta asks for at sign-in:");
+        for s in app::FACEBOOK_SCOPES.iter().chain(app::THREADS_SCOPES) {
+            println!("  {}: {}", s.name, s.for_what);
+        }
+    });
     Ok(())
 }
 
@@ -160,7 +160,7 @@ pub fn strip_nulls(v: Value) -> Value {
     }
 }
 
-pub fn info(ctx: &Ctx) -> Result<(), CliError> {
+pub fn info(_ctx: &Ctx) -> Result<(), CliError> {
     let info = CliInfo::new(
         BIN,
         env!("CARGO_PKG_VERSION"),
@@ -169,24 +169,17 @@ pub fn info(ctx: &Ctx) -> Result<(), CliError> {
             required: true,
             method: "browser-session".into(),
             login_hint: Some(format!(
-                "{BIN} registration; {BIN} auth set-app --app-id <ID> --stdin; \
-                 {BIN} auth set-app --threads --app-id <ID> --stdin; {BIN} auth login"
+                "{BIN} profiles add <NAME>; {BIN} registration; {CMD} auth set-app --app-id <ID> --stdin; \
+                 {CMD} auth set-app --threads --app-id <ID> --stdin; {CMD} auth login"
             )),
         },
-        &["auth", "accounts", "posts", "comments", "api", "config", "hosting"],
+        &[
+            "auth", "profiles", "accounts", "posts", "comments", "api", "config", "hosting",
+        ],
     )
     .with_profiles(&[pk_cli_social::PROFILE])
     .with_build(pk_cli_core::build_info!());
     let mut v = to_json(&info)?;
-    // Whether this install has its app. A config that does not read has
-    // none: `info` still answers, and says why.
-    let cfg = ctx.config().unwrap_or_else(|e| {
-        eprintln!("warning: the config does not read: {}", e.message());
-        crate::config::Config::default()
-    });
-    v["app_configured"] = cfg.app_id.is_some().into();
-    v["threads_app_configured"] = cfg.threads_app_id.is_some().into();
-    v["hosting_configured"] = cfg.r2.is_some().into();
     v["platforms"] = json!(["instagram", "facebook", "threads"]);
     output::json(&v);
     Ok(())

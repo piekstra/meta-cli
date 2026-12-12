@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use pk_cli_config::profile::command::ProfilesCommand;
+use pk_cli_config::profile::ProfileArg;
 use pk_cli_core::CommonArgs;
 use pk_cli_selfupdate::SelfUpdateArgs;
 
@@ -18,6 +20,13 @@ use crate::platform::Platform;
 pub struct Cli {
     #[command(flatten)]
     pub common: CommonArgs,
+
+    /// `--profile <NAME>`: the profile (one account: a Page, its Instagram
+    /// account and a Threads profile) a command acts on. Required by every
+    /// command that touches an account or its credentials; there is no
+    /// default and no environment variable.
+    #[command(flatten)]
+    pub profile: ProfileArg,
 
     /// Config file location (default ~/.config/meta/config.json).
     #[arg(long, global = true, value_name = "PATH", env = "META_CONFIG")]
@@ -39,9 +48,15 @@ pub enum Command {
     /// Threads, store the app's secrets, and the stored sign-ins.
     #[command(subcommand)]
     Auth(AuthCmd),
+    /// The profiles on this machine, one account each: list, add, rename,
+    /// remove, and adopt the sign-in kept before meta had profiles. Needs no
+    /// --profile.
+    #[command(subcommand)]
+    Profiles(ProfilesCommand),
     /// What the owner sets up at developers.facebook.com for meta: the app,
     /// its use cases, the redirect URIs and the permissions
-    /// (registration/v1). Reads no secret and makes no request.
+    /// (registration/v1). Reads no secret and makes no request. Needs no
+    /// --profile; with one, says whether that profile's apps are set.
     Registration,
     /// The accounts the sign-ins reach: the Facebook Page, its Instagram
     /// account and the Threads profile (account-list/v1).
@@ -56,7 +71,7 @@ pub enum Command {
     #[command(subcommand)]
     Comments(CommentsCmd),
     /// One request to the Graph API (or with --threads the Threads API) as
-    /// the signed-in account: `meta api GET /me`. Anything but GET needs
+    /// the signed-in account: `meta --profile <NAME> api GET /me`. Anything but GET needs
     /// --force.
     Api(ApiCmd),
     /// Non-secret settings: the app ids, the Page, the Graph API version.
@@ -92,8 +107,9 @@ pub enum AuthCmd {
     /// The sign-ins and whether they still work (auth-status/v1). Reads the
     /// Keychain only with --check.
     Status(StatusArgs),
-    /// Remove the stored sign-ins; --forget also removes the app secrets, the
-    /// R2 token and the vault's key.
+    /// Remove the profile's stored sign-ins; --forget also removes its app
+    /// secrets and R2 token, and the vault's key once nothing is
+    /// left in it.
     Logout(LogoutArgs),
     /// Store the app: its id in the config, and its secret, read from
     /// standard input, in the Keychain vault. --threads for the Threads app
@@ -134,7 +150,8 @@ pub struct LogoutArgs {
     /// Remove this one only (default both).
     #[arg(long, value_enum, value_name = "SERVICE")]
     pub only: Option<Service>,
-    /// Also remove the app secrets, the R2 token and the vault's key.
+    /// Also remove the profile's app secrets and R2 token, and the vault's
+    /// key once nothing is left in it.
     #[arg(long, conflicts_with = "only")]
     pub forget: bool,
 }
@@ -221,7 +238,7 @@ pub enum FacebookKind {
 pub struct CreateArgs {
     /// The video file (MP4). Instagram and Facebook take it from here.
     /// Threads takes only an address: --video-url, or with R2 hosting set
-    /// (`meta hosting set-r2`) meta puts the file in the bucket and gives
+    /// (`meta --profile <NAME> hosting set-r2`) meta puts the file in the bucket and gives
     /// Threads a signed link to it.
     #[arg(value_name = "VIDEO")]
     pub video: PathBuf,
@@ -240,8 +257,8 @@ pub struct CreateArgs {
     /// Publish at this time (RFC 3339, e.g. 2027-01-05T18:00:00-05:00):
     /// Facebook only, which schedules natively, a Reel 10 minutes to 29 days
     /// ahead and a Page video up to 6 months. Instagram and Threads have no
-    /// scheduling: run `posts create` at the time, or --hold and `posts
-    /// publish` within 24 hours.
+    /// scheduling: run `meta --profile <NAME> posts create` at the time, or --hold and
+    /// `meta --profile <NAME> posts publish` within 24 hours.
     #[arg(long, value_name = "TIME", visible_alias = "schedule")]
     pub publish_at: Option<String>,
     /// Facebook: a Reel or a regular Page video. Default: a Reel when the
@@ -262,7 +279,7 @@ pub struct CreateArgs {
     #[arg(long, value_name = "TAG")]
     pub topic_tag: Option<String>,
     /// Instagram, Threads: upload and process the video, then stop before
-    /// publishing; `posts publish <CONTAINER>` finishes it (within 24 hours).
+    /// publishing; `meta --profile <NAME> posts publish <CONTAINER>` finishes it (within 24 hours).
     #[arg(long, conflicts_with = "publish_at")]
     pub hold: bool,
     /// How long to wait for Meta to process the video, in minutes.
@@ -449,10 +466,10 @@ pub struct HostingStatusArgs {
 pub enum ConfigCmd {
     /// Where the config file is.
     Path,
-    /// The settings.
+    /// The settings: the whole file, or with --profile that profile's view.
     Show,
-    /// Set one (app_id, threads_app_id, config_id, page, graph_version,
-    /// redirect_page, port).
+    /// Set one: per profile (with --profile) app_id, threads_app_id,
+    /// config_id, page; this machine's graph_version, redirect_page, port.
     Set { key: String, value: String },
     /// Remove one.
     Unset { key: String },
