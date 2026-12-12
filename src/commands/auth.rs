@@ -41,7 +41,7 @@ pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
         AuthCmd::Logout(a) => logout(ctx, a),
         AuthCmd::SetApp(a) => set_app(ctx, a),
         AuthCmd::Key(a) => {
-            let code = store::open_vault()?.check_key(a)?.emit(ctx.json());
+            let code = ctx.store()?.vault().check_key(a)?.emit(ctx.json());
             if code != 0 {
                 std::process::exit(code);
             }

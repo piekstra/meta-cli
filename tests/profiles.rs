@@ -14,6 +14,7 @@ const ACCOUNT_COMMANDS: &[&[&str]] = &[
     &["auth", "login"],
     &["auth", "status"],
     &["auth", "logout"],
+    &["auth", "key", "--no-dialog"],
     &["auth", "set-app", "--app-id", "100000000000009"],
     &["accounts", "list"],
     &["posts", "list"],
@@ -131,7 +132,6 @@ fn the_commands_that_touch_no_account_need_no_profile() {
         &["config", "set", "graph_version", "v26.0"],
         &["config", "unset", "graph_version"],
         &["registration", "--json"],
-        &["auth", "key", "--json"],
         &["posts", "list", "--help"],
     ] {
         env.bare_cmd().args(args).assert().success();

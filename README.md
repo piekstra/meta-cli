@@ -40,9 +40,9 @@ meta profiles remove studio         # with its sign-ins; asks first (--force)
 meta --profile work posts list
 ```
 
-`--help`, `--version`, `info`, `profiles`, `completions`, `self-update`,
-`config path` and `auth key` (the vault's one key, shared by every profile)
-need no profile. `registration` and `config show` take one
+`--help`, `--version`, `info`, `profiles`, `completions`, `self-update` and
+`config path` need no profile. `auth key` needs one, though every profile
+shares the vault's key: it reads a credential. `registration` and `config show` take one
 optionally (with it they show that profile's settings), as do `config set`
 and `config unset` for this machine's keys (`graph_version`, `redirect_page`,
 `port`). The Page or account a command reads within a profile stays a flag:

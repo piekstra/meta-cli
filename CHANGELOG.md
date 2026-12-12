@@ -5,7 +5,7 @@
 ### Changed: `--profile <NAME>` is required
 
 - Every command that touches an account or its credentials now needs
-  `--profile <NAME>`: `auth login|status|logout|set-app`, `accounts
+  `--profile <NAME>`: `auth login|status|logout|set-app|key`, `accounts
   list`, `posts list|get|create|publish`, `comments
   list|unanswered|reply`, `api`, `hosting set-r2|status|unset`, and `config
   set|unset` of `app_id`, `threads_app_id`, `config_id` and `page`. There is
@@ -14,8 +14,7 @@
   2 listing the profiles, before any vault or network work. Callers (scripts,
   schedulers, skills) must pass it.
 - Needing no profile: `--help`, `--version`, `info`, `profiles …`,
-  `completions`, `self-update`, `config path`, and `auth key`, which checks
-  the one vault key every profile shares (it accepts `--profile` too). `registration` and `config
+  `completions`, `self-update`, `config path`. `registration` and `config
   show` take one optionally; `config set|unset` of `graph_version`,
   `redirect_page` and `port` (this machine's) too.
 - `--platform` and the `page` setting still pick the Page or account within
