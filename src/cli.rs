@@ -47,7 +47,8 @@ pub enum Command {
     /// account and the Threads profile (account-list/v1).
     #[command(subcommand)]
     Accounts(AccountsCmd),
-    /// Our posts: list them with their counts, read one, post a video.
+    /// Our posts: list them with their counts, read one, post a video,
+    /// delete a Facebook post.
     #[command(subcommand)]
     Posts(PostsCmd),
     /// Comments on our posts: read a thread, find the ones waiting for an

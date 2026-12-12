@@ -68,8 +68,9 @@ fn a_published_post_needs_its_own_flag() {
     for (env, id) in [
         (Env::signed_in(), VIDEO),
         (Env::signed_in(), page_post.as_str()),
-        // Its time has come, whatever `published` still says.
+        // Its time has come, whatever `published` still says, or is close.
         (scheduled(-1), VIDEO),
+        (scheduled(60), VIDEO),
     ] {
         for flags in [&["--force"][..], &["--dry-run"]] {
             let (code, v) = delete(&env, id, flags);
@@ -118,6 +119,8 @@ fn a_refused_deletion_is_an_error() {
     for (how, says) in [
         (Deletion::SaysNo, "did not delete"),
         (Deletion::Refused, "cannot be deleted"),
+        // Not exit 4: the post is there.
+        (Deletion::Unsupported, "still on Facebook"),
     ] {
         let env = scheduled(3600);
         env.server.set(|s| s.delete = how);
@@ -125,6 +128,24 @@ fn a_refused_deletion_is_an_error() {
         assert_eq!(code, 5, "{v}");
         assert_eq!(v["error"]["reason"], "refused", "{v}");
         assert!(v["error"]["message"].as_str().unwrap().contains(says), "{v}");
+    }
+}
+
+#[test]
+fn a_deletion_nothing_confirms_is_not_called_either_way() {
+    for how in [Deletion::Unsupported, Deletion::LostAnswer] {
+        let env = scheduled(3600);
+        env.server.set(|s| {
+            s.delete = how;
+            s.expired_after_delete = true;
+        });
+        let (code, v) = delete(&env, VIDEO, &["--force"]);
+        assert_eq!(code, 5, "{v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("may or may not"),
+            "{v}"
+        );
+        assert!(v["error"]["remedy"].as_str().unwrap().contains("posts get"), "{v}");
     }
 }
 
@@ -169,6 +190,18 @@ fn a_block_is_told_by_when_it_came() {
     let (code, v) = delete(&env, VIDEO, &["--force"]);
     assert_eq!((code, &v["error"]["reason"]), (3, &"access_blocked".into()), "{v}");
     assert_eq!(env.server.requests().len(), 2);
+}
+
+#[test]
+fn a_block_after_a_failed_deletion_is_the_error() {
+    let env = scheduled(3600);
+    env.server.set(|s| {
+        s.delete = Deletion::Refused;
+        s.blocked_after_delete = true;
+    });
+    let (code, v) = delete(&env, VIDEO, &["--force"]);
+    assert_eq!((code, &v["error"]["reason"]), (3, &"access_blocked".into()), "{v}");
+    assert_eq!(env.server.requests().len(), 3);
 }
 
 #[test]

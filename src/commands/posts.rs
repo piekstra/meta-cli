@@ -39,6 +39,10 @@ const POLL: Duration = Duration::from_secs(10);
 /// How many times a deleted post is read before it counts as still there.
 const GONE_READS: u32 = 3;
 
+/// A post due within this many seconds counts as going out: a deletion is
+/// tried up to three times, with waits of up to 30 seconds between.
+const DUE: u64 = 120;
+
 /// `posts delete` found the post published and had no --published.
 const PUBLISHED: Reason = Reason::Provider("already_published");
 
@@ -1380,8 +1384,10 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         return emit_deleted(ctx, Value::Object(v));
     }
     confirm::gate(&ctx.common, a.force, &prompt)?;
-    // Its time may have come while the question waited for its answer.
-    allowed(&m, a)?;
+    // It may have gone out while the question waited for its answer.
+    if !a.force {
+        allowed(&ours(&api, &s.page_id, &a.id)?, a)?;
+    }
 
     let refused = match api.delete(&path) {
         Ok(r) if r["success"] == false => {
@@ -1395,16 +1401,28 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         (Ok(true), _) => {
             v.insert("verified".into(), true.into());
         }
-        // Meta's refusal, and the post is there or did not read.
-        (_, Some(e)) => return Err(e),
+        (Err(read), Some(_)) if graph::is_blocked(&read) => return Err(read),
+        // Never the refusal's own exit code: Meta refuses a deletion it does
+        // not support as it does one of an object it does not have.
+        (Ok(false), Some(e)) => {
+            let why = e.reason().filter(|_| e.exit_code() == 5).unwrap_or(REFUSED);
+            return Err(
+                CliError::Upstream(format!("{} is still on Facebook, not deleted: {}", a.id, e.message())).because(why),
+            );
+        }
+        (Err(read), Some(e)) => {
+            return Err(CliError::Upstream(format!(
+                "{} may or may not be deleted: {}; and reading it back failed: {}",
+                a.id,
+                e.message(),
+                read.message()
+            ))
+            .with_remedy(still_there(&a.id)))
+        }
         (Ok(false), None) => {
             return Err(
-                CliError::Upstream(format!("Facebook said it deleted {}, and still shows it", a.id)).with_remedy(
-                    format!(
-                "`{BIN} posts get {} --platform facebook` is exit 4 once it is gone; otherwise delete it on Facebook",
-                a.id
-            ),
-                ),
+                CliError::Upstream(format!("Facebook said it deleted {}, and still shows it", a.id))
+                    .with_remedy(still_there(&a.id)),
             )
         }
         (Err(e), None) => {
@@ -1413,6 +1431,10 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         }
     }
     emit_deleted(ctx, Value::Object(v))
+}
+
+fn still_there(id: &str) -> String {
+    format!("`{BIN} posts get {id} --platform facebook` is exit 4 once it is gone; otherwise delete it on Facebook")
 }
 
 /// The post as Facebook has it, when it is the Page's own. A Page post's id
@@ -1438,10 +1460,10 @@ fn ours(api: &Api<'_, BlockingTransport>, page: &str, id: &str) -> Result<Value,
 /// The post's stage now, refused when it is published and --published was
 /// not given.
 fn allowed(m: &Value, a: &DeleteArgs) -> Result<facebook::Stage, CliError> {
-    let stage = facebook::stage(m, now() as i64);
+    let stage = facebook::stage(m, (now() + DUE) as i64);
     if stage == facebook::Stage::Published && !a.published {
         return Err(
-            CliError::Usage(format!("{} is already published, or going out now", a.id))
+            CliError::Usage(format!("{} is already published, or goes out within two minutes", a.id))
                 .because(PUBLISHED)
                 .with_remedy("add --published to delete a published post with its views, likes and comments"),
         );

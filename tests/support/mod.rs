@@ -143,6 +143,8 @@ pub struct State {
     pub blocked_after: Option<String>,
     /// The same for every request after a DELETE.
     pub blocked_after_delete: bool,
+    /// Every GET after a DELETE answers code 190.
+    pub expired_after_delete: bool,
     /// Threads fails to fetch the video.
     pub threads_fetch_fails: bool,
     /// The address Threads was last given for a video.
@@ -192,6 +194,8 @@ pub enum Deletion {
     SaysNo,
     /// An error, and the object stays.
     Refused,
+    /// The error Meta also gives for an object it does not have.
+    Unsupported,
     /// Deleted, and the first answer is a 502.
     LostAnswer,
 }
@@ -369,6 +373,8 @@ fn route(req: &Req, st: &mut State) -> (u16, Value) {
     }
     if let Some(rest) = p.strip_prefix("/graph/v27.0") {
         let expired = st.expired && !rest.starts_with("/oauth");
+        let expired =
+            expired || (st.expired_after_delete && req.method == "GET" && before.iter().any(|r| r.method == "DELETE"));
         if expired || st.expired_at.as_deref().is_some_and(|at| rest.ends_with(at)) {
             return (400, fixture("graph/error-expired-token.json"));
         }
@@ -451,6 +457,7 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
                 400,
                 json!({"error": {"message": "This video cannot be deleted", "type": "OAuthException", "code": 100}}),
             ),
+            Deletion::Unsupported => not_found(),
             Deletion::LostAnswer => {
                 st.deleted.push(id);
                 (502, json!({}))
