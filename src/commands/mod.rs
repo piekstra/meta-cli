@@ -20,7 +20,7 @@ use pk_cli_core::{CliError, CommonArgs};
 use pk_cli_selfupdate::Updater;
 use serde_json::Value;
 
-use crate::cli::{AccountsCmd, Cli, Command, ConfigCmd};
+use crate::cli::{AccountsCmd, AuthCmd, Cli, Command, ConfigCmd};
 use crate::config::Config;
 use crate::platform::Platform;
 use crate::store::{self, Store};
@@ -82,9 +82,13 @@ pub enum Need {
 
 /// Which commands need `--profile` (DESIGN.md §2.5): every one that touches
 /// an account or its credentials. `config set` and `config unset` need it
-/// for the keys kept per profile only.
+/// for the keys kept per profile only; `auth key`, which checks the one
+/// vault key every profile shares, needs none.
 pub fn needs_profile(cli: &Cli) -> Need {
     match &cli.command {
+        // The vault's key is one for every profile: `auth key` checks it
+        // whatever profile is named, so it needs none.
+        Command::Auth(AuthCmd::Key(_)) => Need::IfGiven,
         Command::Auth(_)
         | Command::Accounts(_)
         | Command::Posts(_)
@@ -185,7 +189,10 @@ impl Ctx {
         file.redirect_page = cfg.redirect_page.clone();
         file.port = cfg.port;
         file.profiles.set_settings(name, &cfg.account())?;
-        if file.profiles.legacy_credential(name).is_some() {
+        if file.profiles.legacy_credential(name).is_some() && !file.account().is_empty() {
+            // The first write that moves the pre-profiles settings: keep the
+            // file as it was, for a rollback to 0.1.
+            crate::config::backup_pre_profiles(&self.store_cfg)?;
             file.set_account(crate::config::Account::default());
         }
         self.store_cfg.save(&file)

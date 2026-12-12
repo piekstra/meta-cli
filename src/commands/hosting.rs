@@ -130,7 +130,9 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
     };
     let store = ctx.store()?;
     if let Some(c) = &creds {
-        store.set_r2(c)?;
+        // Under the lock, so `auth logout --forget` of another profile never
+        // clears the vault between its check and this write.
+        ctx.lock()?.hold(|| store.set_r2(c))?;
     }
     cfg.r2 = Some(R2Settings {
         account_id,

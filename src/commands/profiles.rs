@@ -65,14 +65,20 @@ impl ProfileHost for Host<'_> {
 
     fn remove_data(&self, name: &ProfileName, legacy: Option<&str>) -> Result<(), CliError> {
         if legacy.is_some() {
-            // The adopted sign-in: its bare entries, and the account fields
-            // still at the top of the config.
+            // The adopted sign-in: the account fields still at the top of
+            // the config, then its bare entries. Each step is safe to run
+            // again (settings already cleared, an entry already gone), and
+            // the profile stays in the config until both are done, still
+            // pointing at the sign-in, so a re-run after a failure finishes.
+            let mut cfg: Config = self.config.load()?;
+            if !cfg.account().is_empty() {
+                crate::config::backup_pre_profiles(self.config)?;
+                cfg.set_account(Account::default());
+                self.config.save(&cfg)?;
+            }
             for e in ENTRIES {
                 self.vault.delete(e)?;
             }
-            let mut cfg: Config = self.config.load()?;
-            cfg.set_account(Account::default());
-            self.config.save(&cfg)?;
             return Ok(());
         }
         let removed = self.vault.remove_profile(name.as_str())?;
@@ -95,8 +101,10 @@ impl ProfileHost for Host<'_> {
     }
 }
 
-/// Whether any profile, or the pre-profiles sign-in, still keeps an entry
-/// in the vault. Looks for the entries' files and reads no keychain item.
+/// Whether any profile, or the pre-profiles sign-in (adopted or not), still
+/// keeps an entry in the vault. Looks for the entries' files and reads no
+/// keychain item. Call it under the lock the clear after it takes, with the
+/// config read there, so a profile signed in meanwhile is seen.
 pub fn anything_kept(cfg: &Config, vault: &Vault) -> Result<bool, CliError> {
     let mut prefixes = vec![String::new()];
     for name in cfg.profiles.names() {
@@ -216,6 +224,81 @@ mod tests {
             after.profiles.names().count(),
             2,
             "the command removes the config entry"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A removal of the adopted profile that fails after its first step (the
+    /// top-level settings cleared, the keychain then out of reach) finishes
+    /// when run again, with entries already gone counted as done, and the
+    /// config from before profiles is kept once.
+    #[test]
+    fn removing_the_adopted_profile_resumes_after_a_failure() {
+        let dir = tmp("remove-resume");
+        let keys = Arc::new(MemoryKeys::new());
+        let vault = Vault::new(keys.clone(), dir.join("vault"));
+        let config = ConfigStore::new(BIN).with_override(Some(dir.join("config.json")));
+        let mut cfg = Config {
+            app_id: Some("100000000000009".into()),
+            ..Config::default()
+        };
+        cfg.profiles.adopt_legacy(name("home"), store::FACEBOOK).unwrap();
+        config.save(&cfg).unwrap();
+        put(&vault, store::FACEBOOK);
+        put(&vault, store::APP_SECRET);
+        let host = Host {
+            config: &config,
+            vault: &vault,
+        };
+
+        keys.cut_off();
+        assert!(host.remove_data(&name("home"), Some(store::FACEBOOK)).is_err());
+        let after: Config = config.load().unwrap();
+        assert_eq!(after.app_id, None, "the first step ran");
+        assert!(vault.contains(store::FACEBOOK).unwrap(), "the entries are still there");
+        let backup = dir.join("config.json.pre-profiles");
+        let kept: Config = serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+        assert_eq!(kept.app_id.as_deref(), Some("100000000000009"));
+
+        keys.reconnect();
+        vault.delete(store::APP_SECRET).unwrap();
+        host.remove_data(&name("home"), Some(store::FACEBOOK)).unwrap();
+        assert!(vault.names().unwrap().is_empty());
+        // Run once more: nothing left to do is not an error, and the copy
+        // from before profiles is not replaced.
+        host.remove_data(&name("home"), Some(store::FACEBOOK)).unwrap();
+        let kept: Config = serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+        assert_eq!(kept.app_id.as_deref(), Some("100000000000009"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rename that fails partway (the keychain out of reach) moves nothing
+    /// for good and finishes when run again.
+    #[test]
+    fn a_rename_resumes_after_a_failure() {
+        let dir = tmp("rename-resume");
+        let keys = Arc::new(MemoryKeys::new());
+        let vault = Vault::new(keys.clone(), dir.join("vault"));
+        let config = ConfigStore::new(BIN).with_override(Some(dir.join("config.json")));
+        let mut cfg = Config::default();
+        cfg.profiles.add(name("work"));
+        config.save(&cfg).unwrap();
+        put(&vault, "work/facebook-session");
+        put(&vault, "work/threads-session");
+        let host = Host {
+            config: &config,
+            vault: &vault,
+        };
+        keys.cut_off();
+        assert!(host.rename_data(&name("work"), &name("job")).is_err());
+        keys.reconnect();
+        // One entry already moved by an earlier, interrupted run.
+        let v = vault.get("work/threads-session").unwrap().unwrap();
+        vault.put("job/threads-session", &v).unwrap();
+        host.rename_data(&name("work"), &name("job")).unwrap();
+        assert_eq!(
+            vault.names().unwrap(),
+            vec!["job/facebook-session", "job/threads-session"]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -41,7 +41,7 @@ pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
         AuthCmd::Logout(a) => logout(ctx, a),
         AuthCmd::SetApp(a) => set_app(ctx, a),
         AuthCmd::Key(a) => {
-            let code = ctx.store()?.vault().check_key(a)?.emit(ctx.json());
+            let code = store::open_vault()?.check_key(a)?.emit(ctx.json());
             if code != 0 {
                 std::process::exit(code);
             }
@@ -633,12 +633,22 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
     let th = a.only.is_none_or(|s| s == Service::Threads);
     let facebook_deleted = fb && lock.forget(|| store.delete(store::FACEBOOK))?;
     let threads_deleted = th && lock.forget(|| store.delete(store::THREADS))?;
-    let cleared = if a.forget { lock.forget(|| store.forget())? } else { 0 };
     // The vault's key serves every profile: it goes, with any file that no
-    // longer decrypts, once no profile keeps anything in the vault.
-    let key_removed = a.forget && !super::profiles::anything_kept(&ctx.config_file()?, store.vault())? && {
-        lock.forget(|| store.clear())?;
-        true
+    // longer decrypts, once no profile (and no sign-in from before profiles,
+    // adopted or not) keeps anything in the vault. The check and the clear
+    // run in one hold of the lock every sign-in and secret write takes, with
+    // the config read inside it, so one stored meanwhile is never cleared.
+    let (cleared, key_removed) = if a.forget {
+        lock.forget(|| {
+            let cleared = store.forget()?;
+            if super::profiles::anything_kept(&ctx.config_file()?, store.vault())? {
+                return Ok((cleared, false));
+            }
+            store.clear()?;
+            Ok((cleared, true))
+        })?
+    } else {
+        (0, false)
     };
     let mut cfg = ctx.config()?;
     if fb {
@@ -702,7 +712,10 @@ fn set_app(ctx: &Ctx, a: &SetAppArgs) -> Result<(), CliError> {
         } else {
             store::APP_SECRET
         };
-        ctx.store()?.set_secret(name, sec)?;
+        // Under the lock, so `auth logout --forget` of another profile never
+        // clears the vault between its check and this write.
+        let store = ctx.store()?;
+        ctx.lock()?.hold(|| store.set_secret(name, sec))?;
     }
     ctx.save_config(&cfg)?;
     let id = if a.threads { &cfg.threads_app_id } else { &cfg.app_id };

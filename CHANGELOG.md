@@ -5,7 +5,7 @@
 ### Changed: `--profile <NAME>` is required
 
 - Every command that touches an account or its credentials now needs
-  `--profile <NAME>`: `auth login|status|logout|set-app|key`, `accounts
+  `--profile <NAME>`: `auth login|status|logout|set-app`, `accounts
   list`, `posts list|get|create|publish`, `comments
   list|unanswered|reply`, `api`, `hosting set-r2|status|unset`, and `config
   set|unset` of `app_id`, `threads_app_id`, `config_id` and `page`. There is
@@ -14,7 +14,8 @@
   2 listing the profiles, before any vault or network work. Callers (scripts,
   schedulers, skills) must pass it.
 - Needing no profile: `--help`, `--version`, `info`, `profiles …`,
-  `completions`, `self-update`, `config path`. `registration` and `config
+  `completions`, `self-update`, `config path`, and `auth key`, which checks
+  the one vault key every profile shares (it accepts `--profile` too). `registration` and `config
   show` take one optionally; `config set|unset` of `graph_version`,
   `redirect_page` and `port` (this machine's) too.
 - `--platform` and the `page` setting still pick the Page or account within
@@ -23,8 +24,10 @@
   `hosting_configured`: they are a profile's (`auth status`, `registration
   --profile <NAME>`, `hosting status`).
 - `auth logout --forget` removes the profile's sign-ins, app secrets and R2
-  token, and the vault's key only once no profile keeps anything in the
-  vault (`key_removed` in its JSON).
+  token, and the vault's key only once nothing else is kept in the vault: no
+  profile's entries and no sign-in from before profiles, adopted or not
+  (`key_removed` in its JSON). The check and the clear run under the lock
+  every sign-in and secret write takes.
 - Messages that name a command include the profile
   (`meta --profile work auth login`).
 
@@ -47,6 +50,24 @@ meta --profile <NAME> auth status --check
 Nothing is moved or renamed, so the Keychain asks for nothing new. The
 adopted profile reads the old top-level settings until its first change moves
 them under its name.
+
+### Rolling back to 0.1
+
+meta 0.1 reads the account settings (app ids, Page, Instagram and Threads
+ids, R2 bucket) at the top of `~/.config/meta/config.json`. Adopting changes
+none of that, but the adopted profile's first config write moves them under
+its name; just before that write meta copies the file once to
+`config.json.pre-profiles` (never replaced afterwards). The vault entries are
+not moved at any point. To go back to 0.1:
+
+```sh
+cp ~/.config/meta/config.json.pre-profiles ~/.config/meta/config.json
+```
+
+then install 0.1. Settings changed since the copy are lost and need setting
+again (`meta config set …`, `meta auth login`). Without a copy (no write since
+adopting) the file still works with 0.1 as it is. A profile added since
+keeps its entries under `<name>/…`, which 0.1 does not read.
 
 ### Other
 

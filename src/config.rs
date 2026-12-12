@@ -16,6 +16,7 @@
 //! them there until its first change moves them under its name.
 
 use pk_cli_config::profile::Profiles;
+use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
 use serde::{Deserialize, Serialize};
 
@@ -274,6 +275,32 @@ impl Config {
             _ => return Err(CliError::Usage(format!("unknown key `{key}` (keys: {KEYS})"))),
         }
         Ok(())
+    }
+}
+
+/// The suffix of the copy [`backup_pre_profiles`] keeps:
+/// `config.json.pre-profiles`.
+pub const PRE_PROFILES_SUFFIX: &str = ".pre-profiles";
+
+/// Keep a copy of the config file as it is, once, before the first write
+/// that takes the pre-profiles account settings off its top level, so going
+/// back to meta 0.1 is a copy back (README: Rolling back). A copy already
+/// there is never replaced: it is the one from before profiles.
+pub fn backup_pre_profiles(store: &ConfigStore) -> Result<(), CliError> {
+    let path = store.path()?;
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(PRE_PROFILES_SUFFIX);
+    let backup = path.with_file_name(name);
+    match pk_cli_core::private_file::write(&backup, &bytes, pk_cli_core::private_file::Replace::Never) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(CliError::Other(format!(
+            "keeping a copy of the config at {} before moving its settings: {e}",
+            backup.display()
+        ))),
     }
 }
 

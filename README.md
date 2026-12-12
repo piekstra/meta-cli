@@ -40,8 +40,9 @@ meta profiles remove studio         # with its sign-ins; asks first (--force)
 meta --profile work posts list
 ```
 
-`--help`, `--version`, `info`, `profiles`, `completions`, `self-update` and
-`config path` need no profile. `registration` and `config show` take one
+`--help`, `--version`, `info`, `profiles`, `completions`, `self-update`,
+`config path` and `auth key` (the vault's one key, shared by every profile)
+need no profile. `registration` and `config show` take one
 optionally (with it they show that profile's settings), as do `config set`
 and `config unset` for this machine's keys (`graph_version`, `redirect_page`,
 `port`). The Page or account a command reads within a profile stays a flag:
@@ -63,6 +64,24 @@ meta --profile <NAME> auth status --check  # check it
 The adopted profile reads the old vault entries where they are, and the old
 account settings at the top of the config until its first change moves them
 under its name. Then pass `--profile <NAME>` everywhere meta is called.
+
+### Rolling back to 0.1
+
+meta 0.1 reads the account settings (app ids, Page, Instagram and Threads
+ids, R2 bucket) at the top of `~/.config/meta/config.json`. Adopting changes
+none of that, but the adopted profile's first config write moves them under
+its name; just before that write meta copies the file once to
+`config.json.pre-profiles` (never replaced afterwards). The vault entries are
+not moved at any point. To go back to 0.1:
+
+```sh
+cp ~/.config/meta/config.json.pre-profiles ~/.config/meta/config.json
+```
+
+then install 0.1. Settings changed since the copy are lost and need setting
+again (`meta config set …`, `meta auth login`). Without a copy (no write since
+adopting) the file still works with 0.1 as it is. A profile added since
+keeps its entries under `<name>/…`, which 0.1 does not read.
 
 ## Before the first sign-in: the owner's steps
 

@@ -15,7 +15,6 @@ const ACCOUNT_COMMANDS: &[&[&str]] = &[
     &["auth", "status"],
     &["auth", "logout"],
     &["auth", "set-app", "--app-id", "100000000000009"],
-    &["auth", "key", "--no-dialog"],
     &["accounts", "list"],
     &["posts", "list"],
     &["posts", "get", "17900000000000001", "-p", "ig"],
@@ -132,6 +131,7 @@ fn the_commands_that_touch_no_account_need_no_profile() {
         &["config", "set", "graph_version", "v26.0"],
         &["config", "unset", "graph_version"],
         &["registration", "--json"],
+        &["auth", "key", "--json"],
         &["posts", "list", "--help"],
     ] {
         env.bare_cmd().args(args).assert().success();
@@ -361,4 +361,47 @@ fn remedies_name_the_profile() {
         remedy.contains(&format!("meta --profile {PROFILE} auth login")),
         "{remedy}"
     );
+}
+
+#[test]
+fn forget_keeps_a_sign_in_from_before_profiles_nobody_adopted() {
+    let env = Env::signed_in();
+    // An older meta's sign-in, not adopted, beside the new profile's.
+    let vault = meta::store::hermetic_vault(&env.dir.join("config/meta/vault"));
+    vault
+        .put(meta::store::THREADS, &pk_cli_secrets::Secret::new("{}"))
+        .unwrap();
+    let (code, v) = env.json(&["auth", "logout", "--forget"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["key_removed"], false, "{v}");
+    let vault = meta::store::hermetic_vault(&env.dir.join("config/meta/vault"));
+    assert!(vault.contains(meta::store::THREADS).unwrap());
+    assert!(env.vault_key_dir().join("vault-key").exists());
+}
+
+#[test]
+fn the_first_move_of_the_old_settings_keeps_a_copy_for_a_rollback() {
+    let env = Env::signed_in();
+    as_before_profiles(&env);
+    let read = |p: &std::path::Path| -> Value {
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        // 0.1 ignores `profiles`: the copy is the old file for it.
+        v.as_object_mut().unwrap().remove("profiles");
+        v
+    };
+    let before = read(&env.config_path());
+    env.bare_cmd().args(["profiles", "adopt", "home"]).assert().success();
+    let backup = env.config_path().with_file_name("config.json.pre-profiles");
+    assert!(!backup.exists(), "adopt changes nothing that needs one");
+    env.bare_cmd()
+        .args(["--profile", "home", "config", "set", "page", "Example Studio"])
+        .assert()
+        .success();
+    assert_eq!(read(&backup), before);
+    // A later write leaves the copy as it was.
+    env.bare_cmd()
+        .args(["--profile", "home", "config", "set", "page", "Another Page"])
+        .assert()
+        .success();
+    assert_eq!(read(&backup), before);
 }

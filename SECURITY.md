@@ -60,7 +60,8 @@ user token lasts about 60 days; `meta --profile <NAME> auth login` again renews 
 
 `meta --profile <NAME> auth logout` removes both sign-ins (`--only facebook|threads` for
 one); `--forget` also removes the profile's app secrets and R2 token, and the
-vault's key once no profile keeps anything in it. A
+vault's key once nothing else is kept in it (no profile's entries and no
+sign-in from before profiles). A
 sign-in can also be removed at Meta: Facebook Settings > Business
 integrations, and Threads Settings > Account > Website permissions.
 
