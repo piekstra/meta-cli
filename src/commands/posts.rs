@@ -1366,14 +1366,6 @@ fn confirmable(ctx: &Ctx, sure: bool, what: &str) -> Result<(), CliError> {
     confirm::require_confirmable(sure, ctx.common.interactive(), what)
 }
 
-/// Whether a write failed by Meta's refusal, so that nothing is on its way.
-/// After any other failure the change may have been made and not show yet.
-fn said_no(failed: &Option<CliError>) -> bool {
-    failed
-        .as_ref()
-        .is_some_and(|e| e.exit_code() == 4 || e.reason() == Some(REFUSED))
-}
-
 fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
     let platform = ctx.need_platform("posts reschedule")?;
     if platform != Platform::Facebook {
@@ -1385,14 +1377,13 @@ fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
     check_id(&a.id, "post")?;
     let at = time::parse_publish_at("at", &a.at)?;
     // The widest window, before anything is read; the post's own after.
-    in_window(
-        "at",
-        at,
-        &Window {
-            what: "post",
-            ..VIDEO_WINDOW
-        },
-    )?;
+    if at <= now() + 600 || at >= now() + VIDEO_WINDOW.most {
+        return Err(CliError::Usage(format!(
+            "--at is {}; Facebook schedules from 10 minutes to at most {} ahead, less for a Reel or a post",
+            time::from_unix(at),
+            VIDEO_WINDOW.said
+        )));
+    }
     confirmable(ctx, a.force || a.dry_run, &format!("move Facebook post {}", a.id))?;
     let signed = Signed::open(ctx)?;
     let (api, s) = signed.graph_page_api()?;
@@ -1456,7 +1447,12 @@ fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
         Err(e) if e.is_auth() => return Err(e),
         Err(e) => Some(e),
     };
-    match (moved(&api, &s.page_id, &a.id, at, !said_no(&refused)), refused) {
+    // Meta's refusal leaves nothing on its way. After any other failure the
+    // move may have been made and not show yet.
+    let said_no = refused
+        .as_ref()
+        .is_some_and(|e| e.exit_code() == 4 || e.reason() == Some(REFUSED));
+    match (moved(&api, &s.page_id, &a.id, at, !said_no), refused) {
         (Ok(None), _) => {
             v.insert("verified".into(), true.into());
         }
@@ -1623,7 +1619,16 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         Err(e) if e.is_auth() => return Err(e),
         Err(e) => Some(e),
     };
-    match (gone(&api, &path, !said_no(&refused)), refused) {
+    // Only a refusal is read once. "No such object" may be the second try of
+    // a deletion that worked and whose answer was lost.
+    match (
+        gone(
+            &api,
+            &path,
+            refused.as_ref().and_then(CliError::reason) != Some(REFUSED),
+        ),
+        refused,
+    ) {
         (Ok(true), _) => {
             v.insert("verified".into(), true.into());
         }

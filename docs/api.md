@@ -1,7 +1,7 @@
 # Meta's APIs as meta uses them
 
-Read December 2026, from Meta's developer documentation; no Meta account or
-app existed yet, so nothing here has been checked against a live answer.
+Read December 2026, from Meta's developer documentation, before any real
+sign-in. What has been seen in a live answer since says so where it stands.
 The points marked **unverified** are where the documentation is thin or
 contradicts itself. Check each on the first real sign-in and post, and
 correct this file and the fixtures with what Meta actually answers.
@@ -221,7 +221,7 @@ otherwise; `--facebook-as` overrides.
 - `DELETE /{id}` with the Page's token, for a video (a Reel included) or a
   Page post. The Page post reference documents it, answering
   `{"success": true}`; the Video reference and the Reels guide do not mention
-  deletion, but Facebook does delete a scheduled Reel so, and a read right
+  deletion. Seen live: Facebook deletes a scheduled Reel so, and a read right
   after no longer finds it.
 - `posts delete` reads the object before and after. After, code 100 with
   subcode 33 means gone: the same token read it a moment before. A DELETE

@@ -168,7 +168,10 @@ fn a_deletion_nothing_confirms_is_not_called_either_way() {
 #[test]
 fn a_deletion_whose_answer_was_lost_is_seen_in_the_read() {
     let env = scheduled(3600);
-    env.server.set(|s| s.delete = Deletion::LostAnswer);
+    env.server.set(|s| {
+        s.delete = Deletion::LostAnswer;
+        s.delete_lag = 2;
+    });
     let (code, v) = delete(&env, VIDEO, &["--force"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["verified"], true, "{v}");
