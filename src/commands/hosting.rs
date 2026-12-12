@@ -72,49 +72,9 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
                 .into(),
         ));
     }
-    let mut cfg = ctx.config()?;
-    let old = cfg.r2.clone();
-    // The value given, else the one stored, checked either way.
-    fn pick(
-        new: &Option<String>,
-        old: Option<&str>,
-        check: fn(&str) -> Result<String, CliError>,
-    ) -> Result<Option<String>, CliError> {
-        new.as_deref().or(old).map(check).transpose()
-    }
-    let account_id = pick(
-        &a.account_id,
-        old.as_ref().map(|o| o.account_id.as_str()),
-        config::check_r2_account_id,
-    )?;
-    let bucket = pick(
-        &a.bucket,
-        old.as_ref().map(|o| o.bucket.as_str()),
-        config::check_r2_bucket,
-    )?;
-    let public_url = if a.no_public_url {
-        None
-    } else {
-        pick(
-            &a.public_url,
-            old.as_ref().and_then(R2Settings::public_address),
-            config::check_r2_public_url,
-        )?
-    };
-    let (Some(account_id), Some(bucket)) = (account_id, bucket) else {
-        let missing: Vec<&str> = [
-            ("--account-id", a.account_id.is_none()),
-            ("--bucket", a.bucket.is_none()),
-        ]
-        .iter()
-        .filter(|(_, m)| *m)
-        .map(|(f, _)| *f)
-        .collect();
-        return Err(
-            CliError::Usage(format!("R2 hosting is not set yet: give {} too", missing.join(", ")))
-                .with_remedy(set_r2_hint()),
-        );
-    };
+    // Checked before the secret is read or stored, and again on the settings
+    // as they are when they are written.
+    merged(a, ctx.config()?.r2.as_ref())?;
     // clap keeps the two together; a half is refused here too, never dropped.
     let creds = match (&a.access_key_id, a.stdin) {
         (Some(id), true) => Some(R2Credentials {
@@ -132,14 +92,15 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
     if let Some(c) = &creds {
         // Under the lock, so `auth logout --forget` of another profile never
         // clears the vault between its check and this write.
-        ctx.lock()?.hold(|| store.set_r2(c))?;
+        ctx.lock()?.hold(|| {
+            ctx.check_profile()?;
+            store.set_r2(c)
+        })?;
     }
-    cfg.r2 = Some(R2Settings {
-        account_id,
-        bucket,
-        public_url,
-    });
-    ctx.save_config(&cfg)?;
+    let cfg = ctx.update_config(|cfg| {
+        cfg.r2 = Some(merged(a, cfg.r2.as_ref())?);
+        Ok(cfg.clone())
+    })?;
     let stored = store.has(store::R2)?;
     let v = settings_json(&cfg, stored);
     let mut v = strip_nulls(v);
@@ -155,6 +116,52 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
         }
     });
     Ok(())
+}
+
+/// The bucket's settings: each value given, else the one stored.
+fn merged(a: &SetR2Args, old: Option<&R2Settings>) -> Result<R2Settings, CliError> {
+    // The value given, else the one stored, checked either way.
+    fn pick(
+        new: &Option<String>,
+        old: Option<&str>,
+        check: fn(&str) -> Result<String, CliError>,
+    ) -> Result<Option<String>, CliError> {
+        new.as_deref().or(old).map(check).transpose()
+    }
+    let account_id = pick(
+        &a.account_id,
+        old.map(|o| o.account_id.as_str()),
+        config::check_r2_account_id,
+    )?;
+    let bucket = pick(&a.bucket, old.map(|o| o.bucket.as_str()), config::check_r2_bucket)?;
+    let public_url = if a.no_public_url {
+        None
+    } else {
+        pick(
+            &a.public_url,
+            old.and_then(R2Settings::public_address),
+            config::check_r2_public_url,
+        )?
+    };
+    let (Some(account_id), Some(bucket)) = (account_id, bucket) else {
+        let missing: Vec<&str> = [
+            ("--account-id", a.account_id.is_none()),
+            ("--bucket", a.bucket.is_none()),
+        ]
+        .iter()
+        .filter(|(_, m)| *m)
+        .map(|(f, _)| *f)
+        .collect();
+        return Err(
+            CliError::Usage(format!("R2 hosting is not set yet: give {} too", missing.join(", ")))
+                .with_remedy(set_r2_hint()),
+        );
+    };
+    Ok(R2Settings {
+        account_id,
+        bucket,
+        public_url,
+    })
 }
 
 /// The fields `set-r2` and `status` share.
@@ -318,10 +325,8 @@ pub fn no_token() -> CliError {
 }
 
 fn unset(ctx: &Ctx) -> Result<(), CliError> {
-    let mut cfg = ctx.config()?;
-    let had = cfg.r2.take().is_some();
     let deleted = ctx.store()?.delete(store::R2)?;
-    ctx.save_config(&cfg)?;
+    let had = ctx.update_config(|cfg| Ok(cfg.r2.take().is_some()))?;
     output::emit(
         ctx.json(),
         "hosting-unset",

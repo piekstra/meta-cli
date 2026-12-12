@@ -10,7 +10,7 @@
 //! names it without moving anything, so no keychain item changes.
 
 use pk_cli_auth::vault::{ProfileMove, Vault};
-use pk_cli_config::profile::command::{self, ProfileHost, ProfilesCommand};
+use pk_cli_config::profile::command::{self, update_in, Change, ProfileHost, ProfilesCommand};
 use pk_cli_config::profile::{ProfileName, Profiles};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
@@ -46,9 +46,14 @@ impl ProfileHost for Host<'_> {
     }
 
     fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
-        let mut cfg: Config = self.config.load()?;
-        cfg.profiles = profiles.clone();
-        self.config.save(&cfg)
+        self.config.update(|cfg: &mut Config| {
+            cfg.profiles = profiles.clone();
+            Ok(())
+        })
+    }
+
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_in(self.config, |cfg: &mut Config| &mut cfg.profiles, change)
     }
 
     fn rename_data(&self, from: &ProfileName, to: &ProfileName) -> Result<(), CliError> {
@@ -70,12 +75,21 @@ impl ProfileHost for Host<'_> {
             // again (settings already cleared, an entry already gone), and
             // the profile stays in the config until both are done, still
             // pointing at the sign-in, so a re-run after a failure finishes.
-            let mut cfg: Config = self.config.load()?;
-            if !cfg.account().is_empty() {
-                crate::config::backup_pre_profiles(self.config)?;
-                cfg.set_account(Account::default());
-                self.config.save(&cfg)?;
-            }
+            // The sign-in is this profile's only while it still points at
+            // it: renamed meanwhile, it is another's, and nothing goes.
+            self.config.update(|cfg: &mut Config| {
+                if cfg.profiles.legacy_credential(name).is_none() {
+                    return Err(CliError::Other(format!(
+                        "profile `{name}` was changed by another command meanwhile; nothing was removed"
+                    ))
+                    .with_remedy(format!("`{BIN} profiles list`, then run this again")));
+                }
+                if !cfg.account().is_empty() {
+                    crate::config::backup_pre_profiles(self.config)?;
+                    cfg.set_account(Account::default());
+                }
+                Ok(())
+            })?;
             for e in ENTRIES {
                 self.vault.delete(e)?;
             }
@@ -162,7 +176,9 @@ mod tests {
         let dir = tmp("legacy");
         let keys = Arc::new(MemoryKeys::new());
         let vault = Vault::new(keys.clone(), dir.join("vault"));
-        let config = ConfigStore::new(BIN).with_override(Some(dir.join("config.json")));
+        let config = ConfigStore::new(BIN)
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(&dir);
         let host = Host {
             config: &config,
             vault: &vault,
@@ -188,7 +204,9 @@ mod tests {
     fn rename_moves_a_profiles_entries_and_leaves_the_adopted_ones() {
         let dir = tmp("rename");
         let vault = Vault::new(MemoryKeys::new(), dir.join("vault"));
-        let config = ConfigStore::new(BIN).with_override(Some(dir.join("config.json")));
+        let config = ConfigStore::new(BIN)
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(&dir);
         let mut cfg = Config {
             page_id: Some("100000000000001".into()),
             ..Config::default()
@@ -237,7 +255,9 @@ mod tests {
         let dir = tmp("remove-resume");
         let keys = Arc::new(MemoryKeys::new());
         let vault = Vault::new(keys.clone(), dir.join("vault"));
-        let config = ConfigStore::new(BIN).with_override(Some(dir.join("config.json")));
+        let config = ConfigStore::new(BIN)
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(&dir);
         let mut cfg = Config {
             app_id: Some("100000000000009".into()),
             ..Config::default()
@@ -279,7 +299,9 @@ mod tests {
         let dir = tmp("rename-resume");
         let keys = Arc::new(MemoryKeys::new());
         let vault = Vault::new(keys.clone(), dir.join("vault"));
-        let config = ConfigStore::new(BIN).with_override(Some(dir.join("config.json")));
+        let config = ConfigStore::new(BIN)
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(&dir);
         let mut cfg = Config::default();
         cfg.profiles.add(name("work"));
         config.save(&cfg).unwrap();

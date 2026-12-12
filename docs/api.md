@@ -1,7 +1,7 @@
 # Meta's APIs as meta uses them
 
-Read December 2026, from Meta's developer documentation; no Meta account or
-app existed yet, so nothing here has been checked against a live answer.
+Read December 2026, from Meta's developer documentation, before any real
+sign-in. What has been seen in a live answer since says so where it stands.
 The points marked **unverified** are where the documentation is thin or
 contradicts itself. Check each on the first real sign-in and post, and
 correct this file and the fixtures with what Meta actually answers.
@@ -194,6 +194,48 @@ otherwise; `--facebook-as` overrides.
   `from` is **absent** for a commenter who has not granted the app access
   (most of them, in development mode); meta shows them as `someone`.
 - A reply: `POST /{comment}/comments` with `message`.
+
+- A video's `scheduled_publish_time` is **text**
+  (`2027-01-06T18:00:00+0000`), as is its `status.publishing_phase.publish_time`;
+  a Page post's is documented as Unix seconds. meta reads both.
+
+## Facebook rescheduling
+
+- `POST /{id}` with `scheduled_publish_time` (Unix seconds) and the Page's
+  token. **Undocumented for a scheduled Reel or video, and unverified**: the
+  Page videos reference says to update a video at the Video endpoint, whose
+  own reference documents no update. The posts guide documents the same
+  request on a Page post, only for what its example changes (`message`), and
+  only for a post the same app made.
+- So `posts reschedule` reads the post after it: the new time shows, or it
+  is exit 5 with the time the post has. If Facebook said it moved it and that
+  read fails, it is exit 0 with `verified: false` and a `warning`; if the
+  move failed and the read fails too, it is exit 5, not knowing whether the
+  post moved.
+- The window is the one for a new post (the documentation gives none for a
+  change): from 10 minutes, to 29 days for a Reel, 30 days for a post and 6
+  months for a Page video.
+
+## Facebook deletion
+
+- `DELETE /{id}` with the Page's token, for a video (a Reel included) or a
+  Page post. The Page post reference documents it, answering
+  `{"success": true}`; the Video reference and the Reels guide do not mention
+  deletion. Seen live: Facebook deletes a scheduled Reel so, and a read right
+  after no longer finds it.
+- `posts delete` reads the object before and after. After, code 100 with
+  subcode 33 means gone: the same token read it a moment before. A DELETE
+  that failed is read too, since a try whose answer was lost may have
+  deleted it.
+- An object counts as unpublished only when it says `published: false`
+  (`is_published` on a post) and is either scheduled for more than two
+  minutes ahead, or a draft: no scheduled time, and a publishing phase that
+  is neither `scheduled` nor `published`. Anything else needs `--published`.
+- A DELETE Meta does not support may answer code 100 with subcode 33 too
+  (**unverified**), so a failed DELETE is never exit 4: the read decides.
+- The Page's token deletes comments and other objects by the same request,
+  so meta wants a post id that starts with the Page's, or a video whose
+  `from` is the Page.
 
 ## Threads
 

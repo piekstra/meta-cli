@@ -30,6 +30,17 @@ const ACCOUNT_COMMANDS: &[&[&str]] = &[
         "--dry-run",
     ],
     &["posts", "publish", "17950000000000001", "-p", "ig", "--dry-run"],
+    &[
+        "posts",
+        "reschedule",
+        "300000000000002",
+        "--at",
+        "2099-01-01T00:00:00Z",
+        "-p",
+        "facebook",
+        "--force",
+    ],
+    &["posts", "delete", "300000000000002", "-p", "facebook", "--force"],
     &["comments", "list", "17900000000000001", "-p", "ig"],
     &["comments", "unanswered"],
     &["comments", "reply", "1", "2", "hi", "-p", "ig", "--dry-run"],
@@ -404,4 +415,29 @@ fn the_first_move_of_the_old_settings_keeps_a_copy_for_a_rollback() {
         .assert()
         .success();
     assert_eq!(read(&backup), before);
+}
+
+#[test]
+fn changes_at_once_all_land() {
+    let env = Env::new();
+    let names: Vec<String> = (0..8).map(|n| format!("p{n}")).collect();
+    let all_at_once = |args: &(dyn Fn(&str) -> Vec<String> + Sync)| {
+        std::thread::scope(|s| {
+            for n in &names {
+                let env = &env;
+                s.spawn(move || env.bare_cmd().args(args(n)).assert().success());
+            }
+        });
+    };
+    let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    all_at_once(&|n| words(&["profiles", "add", n]));
+    all_at_once(&|n| words(&["--profile", n, "config", "set", "page", &format!("Page {n}")]));
+    for n in &names {
+        let (code, v) = json_as(&env, n, &["config", "show"]);
+        assert_eq!(
+            (code, v["page"].as_str()),
+            (0, Some(format!("Page {n}").as_str())),
+            "{v}"
+        );
+    }
 }

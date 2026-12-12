@@ -29,7 +29,7 @@ use super::sources::Signed;
 use super::{Ctx, Hosts};
 use crate::app::{self, FACEBOOK_SCOPES, THREADS_SCOPES};
 use crate::cli::{AuthCmd, LoginArgs, LogoutArgs, Service, SetAppArgs, StatusArgs};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::graph::{self, Api, Which};
 use crate::store::{self, FacebookSession, Store, ThreadsSession};
 use crate::{now, time, BIN, CMD};
@@ -294,13 +294,17 @@ impl Run<'_> {
             scopes: granted.clone(),
             obtained_at: t,
         };
-        self.lock.store_signin(|| self.store.set_facebook(&session))?;
-        let mut cfg = self.ctx.config()?;
-        cfg.page_id = Some(page_id.clone());
-        cfg.page_name = Some(page_name.clone());
-        cfg.ig_user_id = ig_id.clone();
-        cfg.ig_username = ig_username.clone();
-        self.ctx.save_config(&cfg)?;
+        self.lock.store_signin(|| {
+            self.ctx.check_profile()?;
+            self.store.set_facebook(&session)
+        })?;
+        self.ctx.update_config(|cfg| {
+            cfg.page_id = Some(page_id.clone());
+            cfg.page_name = Some(page_name.clone());
+            cfg.ig_user_id = ig_id.clone();
+            cfg.ig_username = ig_username.clone();
+            Ok(())
+        })?;
 
         let missing: Vec<&str> = FACEBOOK_SCOPES
             .iter()
@@ -391,11 +395,15 @@ impl Run<'_> {
             scopes: Vec::new(),
             obtained_at: t,
         };
-        self.lock.store_signin(|| self.store.set_threads(&session))?;
-        let mut cfg = self.ctx.config()?;
-        cfg.threads_user_id = Some(user_id.clone());
-        cfg.threads_username = username.clone();
-        self.ctx.save_config(&cfg)?;
+        self.lock.store_signin(|| {
+            self.ctx.check_profile()?;
+            self.store.set_threads(&session)
+        })?;
+        self.ctx.update_config(|cfg| {
+            cfg.threads_user_id = Some(user_id.clone());
+            cfg.threads_username = username.clone();
+            Ok(())
+        })?;
         Ok(strip_nulls(json!({
             "user_id": user_id,
             "username": username,
@@ -633,35 +641,37 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
     let th = a.only.is_none_or(|s| s == Service::Threads);
     let facebook_deleted = fb && lock.forget(|| store.delete(store::FACEBOOK))?;
     let threads_deleted = th && lock.forget(|| store.delete(store::THREADS))?;
+    let cleared = if a.forget { lock.forget(|| store.forget())? } else { 0 };
+    // Only while the sign-in is still gone: one stored again since (another
+    // `auth login`) keeps the accounts it wrote. Looking reads no key.
+    ctx.update_config(|cfg| {
+        if fb && !store.has(store::FACEBOOK)? {
+            cfg.page_id = None;
+            cfg.page_name = None;
+            cfg.ig_user_id = None;
+            cfg.ig_username = None;
+        }
+        if th && !store.has(store::THREADS)? {
+            cfg.threads_user_id = None;
+            cfg.threads_username = None;
+        }
+        Ok(())
+    })?;
     // The vault's key serves every profile: it goes, with any file that no
     // longer decrypts, once no profile (and no sign-in from before profiles,
     // adopted or not) keeps anything in the vault. The check and the clear
     // run in one hold of the lock every sign-in and secret write takes, with
     // the config read inside it, so one stored meanwhile is never cleared.
-    let (cleared, key_removed) = if a.forget {
-        lock.forget(|| {
-            let cleared = store.forget()?;
+    // `hold`, not `forget`, which deletes without the lock when another
+    // process has it: this reaches past the profile.
+    let key_removed = a.forget
+        && lock.hold(|| {
             if super::profiles::anything_kept(&ctx.config_file()?, store.vault())? {
-                return Ok((cleared, false));
+                return Ok(false);
             }
             store.clear()?;
-            Ok((cleared, true))
-        })?
-    } else {
-        (0, false)
-    };
-    let mut cfg = ctx.config()?;
-    if fb {
-        cfg.page_id = None;
-        cfg.page_name = None;
-        cfg.ig_user_id = None;
-        cfg.ig_username = None;
-    }
-    if th {
-        cfg.threads_user_id = None;
-        cfg.threads_username = None;
-    }
-    ctx.save_config(&cfg)?;
+            Ok(true)
+        })?;
     output::emit(
         ctx.json(),
         "auth-logout",
@@ -701,9 +711,9 @@ fn set_app(ctx: &Ctx, a: &SetAppArgs) -> Result<(), CliError> {
     if a.app_id.is_none() && !a.stdin {
         return Err(CliError::Usage("give --app-id, --stdin (the secret), or both".into()));
     }
-    let mut cfg = ctx.config()?;
+    // Checked before the secret is read or stored.
     if let Some(id) = &a.app_id {
-        cfg.set(if a.threads { "threads_app_id" } else { "app_id" }, id)?;
+        config::check_app_id(id.trim())?;
     }
     let secret = if a.stdin { Some(read_secret()?) } else { None };
     if let Some(sec) = &secret {
@@ -715,9 +725,17 @@ fn set_app(ctx: &Ctx, a: &SetAppArgs) -> Result<(), CliError> {
         // Under the lock, so `auth logout --forget` of another profile never
         // clears the vault between its check and this write.
         let store = ctx.store()?;
-        ctx.lock()?.hold(|| store.set_secret(name, sec))?;
+        ctx.lock()?.hold(|| {
+            ctx.check_profile()?;
+            store.set_secret(name, sec)
+        })?;
     }
-    ctx.save_config(&cfg)?;
+    let cfg = ctx.update_config(|cfg| {
+        if let Some(id) = &a.app_id {
+            cfg.set(if a.threads { "threads_app_id" } else { "app_id" }, id)?;
+        }
+        Ok(cfg.clone())
+    })?;
     let id = if a.threads { &cfg.threads_app_id } else { &cfg.app_id };
     output::emit(
         ctx.json(),

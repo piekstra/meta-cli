@@ -33,17 +33,13 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
             output::emit(ctx.json(), "config", v, |v| output::kv(v, 0));
         }
         ConfigCmd::Set { key, value } => {
-            let mut cfg = ctx.config()?;
-            cfg.set(key, value)?;
-            ctx.save_config(&cfg)?;
+            ctx.update_config(|cfg| cfg.set(key, value))?;
             output::emit(ctx.json(), "config-set", json!({"key": key, "set": true}), |_| {
                 ctx.note(format!("{key} set"))
             });
         }
         ConfigCmd::Unset { key } => {
-            let mut cfg = ctx.config()?;
-            cfg.unset(key)?;
-            ctx.save_config(&cfg)?;
+            ctx.update_config(|cfg| cfg.unset(key))?;
             output::emit(ctx.json(), "config-unset", json!({"key": key, "set": false}), |_| {
                 ctx.note(format!("{key} removed"))
             });

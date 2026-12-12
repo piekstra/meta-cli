@@ -27,7 +27,7 @@ pub const FACEBOOK_SCOPES: &[Scope] = &[
     },
     Scope {
         name: "pages_manage_posts",
-        for_what: "post Reels and videos to the Page",
+        for_what: "post Reels and videos to the Page, and move or delete its posts",
     },
     Scope {
         name: "pages_manage_engagement",
@@ -122,12 +122,12 @@ pub fn owner_steps(redirect: &str, port: u16) -> Vec<String> {
         "Leave the app in Development mode. It acts only on accounts you hold a role on, which needs no App \
          Review and no business verification."
             .into(),
-        "App settings > Basic: copy the App ID and App Secret, then `meta auth set-app --app-id <APP_ID> \
-         --stdin` with the secret on standard input, and `meta auth set-app --threads --app-id \
+        "App settings > Basic: copy the App ID and App Secret; name the account with `meta profiles add <NAME>` (once), then `meta --profile <NAME> auth set-app --app-id <APP_ID> \
+         --stdin` with the secret on standard input, and `meta --profile <NAME> auth set-app --threads --app-id \
          <THREADS_APP_ID> --stdin` with the Threads app secret."
             .into(),
         format!(
-            "`meta auth login`: Facebook's consent page, then Threads'. Choose the Page and the Instagram \
+            "`meta --profile <NAME> auth login`: Facebook's consent page, then Threads'. Choose the Page and the Instagram \
              account when Facebook asks. The redirect page forwards each answer to meta on \
              http://127.0.0.1:{port}/callback."
         ),
@@ -151,8 +151,8 @@ pub fn owner_steps(redirect: &str, port: u16) -> Vec<String> {
         "Manage account > Billing > Billable usage > Create budget alert: a threshold of 1 USD, to your email. It \
          warns; nothing stops at it."
             .into(),
-        "`meta hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> \
-         --stdin` with the Secret Access Key on standard input, then `meta hosting status --check`."
+        "`meta --profile <NAME> hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> \
+         --stdin` with the Secret Access Key on standard input, then `meta --profile <NAME> hosting status --check`."
             .into(),
     ]
 }
@@ -168,7 +168,7 @@ mod tests {
             assert!(steps.contains(s.name), "{}", s.name);
         }
         assert!(steps.contains("https://example.com/cb"));
-        assert!(steps.contains("meta hosting set-r2") && steps.contains("1 day after upload"));
+        assert!(steps.contains("meta --profile <NAME> hosting set-r2") && steps.contains("1 day after upload"));
         assert!(steps.contains("Keep it private") && steps.contains("Create budget alert"));
         assert!(!steps.contains("--public-url"));
         assert_eq!(scope_list(THREADS_SCOPES).split(',').count(), 5);

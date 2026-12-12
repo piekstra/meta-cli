@@ -261,6 +261,17 @@ So a calendar of posts runs `meta --profile <NAME> posts create` from our own sc
 Instagram and Threads time, and hands Facebook its time with `--publish-at`
 (alias `--schedule`), an RFC 3339 time with its offset.
 
+`meta --profile <NAME> posts reschedule <ID> --at <TIME> -p facebook` moves a scheduled
+Facebook post. It reads the post first, refuses one that is already published
+or due within two minutes, and a time outside Facebook's window, asks unless `--force`, and reads the new
+time back. `--dry-run` only reads.
+
+`meta --profile <NAME> posts delete <ID> -p facebook` (alias `cancel`) takes back a scheduled
+Facebook post, by the id `posts create` printed. It reads the post first,
+refuses one that is already published, or due within two minutes, unless
+`--published` is given, asks unless `--force`, and reads the post again to confirm it is gone. `--dry-run`
+only reads. Instagram and Threads posts are deleted in their apps.
+
 A caption with a referral or affiliate link (`?ref=`, `?tag=`, `aff…`) must
 say so ("referral link", "affiliate link", "#ad", "commission"), or `posts
 create` refuses it.

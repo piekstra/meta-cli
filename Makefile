@@ -51,7 +51,7 @@ dev:
 # with its key in a file there, and META_TEST_ROOT points every Meta host at
 # a closed local port.
 HERMETIC := META_KEYCHAIN_SERVICE=piekstra.meta.hermetic-tests \
-	XDG_CONFIG_HOME=$(CURDIR)/target/smoke-config META_TEST_ROOT=http://127.0.0.1:9
+	HOME=$(CURDIR)/target/smoke-config/home XDG_CONFIG_HOME=$(CURDIR)/target/smoke-config META_TEST_ROOT=http://127.0.0.1:9
 smoke: build
 	@./target/debug/$(BIN) --version >/dev/null
 	@./target/debug/$(BIN) info >/dev/null
@@ -67,7 +67,7 @@ smoke: build
 	@$(HERMETIC) ./target/debug/$(BIN) --profile smoke posts list --json >/dev/null 2>&1; \
 		test $$? -eq 3 || { echo "smoke: a read without a sign-in did not exit 3"; exit 1; }
 	@for c in "auth login" "auth status" "auth logout" "auth set-app" "auth key" registration \
-		"accounts list" "posts list" "posts get" "posts create" "posts publish" \
+		"accounts list" "posts list" "posts get" "posts create" "posts publish" "posts delete" "posts reschedule" \
 		"comments list" "comments unanswered" "comments reply" api \
 		"config show" "config set" "hosting set-r2" "hosting status" "hosting unset" \
 		"profiles list" "profiles add" "profiles rename" "profiles remove" "profiles adopt"; do \

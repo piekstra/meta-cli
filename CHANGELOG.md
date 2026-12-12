@@ -6,7 +6,7 @@
 
 - Every command that touches an account or its credentials now needs
   `--profile <NAME>`: `auth login|status|logout|set-app|key`, `accounts
-  list`, `posts list|get|create|publish`, `comments
+  list`, `posts list|get|create|publish|reschedule|delete`, `comments
   list|unanswered|reply`, `api`, `hosting set-r2|status|unset`, and `config
   set|unset` of `app_id`, `threads_app_id`, `config_id` and `page`. There is
   no default profile, no environment variable and no config value that picks
@@ -32,7 +32,7 @@
 
 ### Added
 
-- `meta profiles list|add|rename|remove|adopt` (cli-common v0.49.0).
+- `meta profiles list|add|rename|remove|adopt` (cli-common v0.50.0).
   A profile's settings are `profiles.<name>` in the config; its secrets are
   vault entries `<name>/…` under the vault's one Keychain item, so a new
   profile adds no Keychain item.
@@ -70,8 +70,14 @@ keeps its entries under `<name>/…`, which 0.1 does not read.
 
 ### Other
 
-- cli-common v0.49.0, from v0.46.0.
+- cli-common v0.50.0, from v0.46.0.
+- Every config write is one locked read-modify-write, so two commands at once
+  both land. A command that waits 10 s for the lock
+  (`~/.config/meta/config.json.lock`) is exit 5, with nothing written. A
+  profile removed or renamed while a command runs is not written to: the
+  command is exit 1 and stores no sign-in or secret for it.
 
 ## 0.1.0
 
-First version.
+First version: posts (list, get, create, publish, reschedule, delete),
+comments, accounts, and video hosting for Threads on R2.

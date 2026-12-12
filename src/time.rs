@@ -10,6 +10,15 @@ pub fn rfc3339(meta: &str) -> Option<String> {
     parse(meta).map(|t| t.to_string())
 }
 
+/// A time Meta sends as Unix seconds or as text: a Page post's
+/// `scheduled_publish_time` is a number, a video's is text.
+pub fn either(v: &serde_json::Value) -> Option<Timestamp> {
+    match v.as_i64() {
+        Some(secs) => Timestamp::from_second(secs).ok(),
+        None => v.as_str().and_then(parse),
+    }
+}
+
 fn parse(s: &str) -> Option<Timestamp> {
     let s = s.trim();
     s.parse::<Timestamp>().ok().or_else(|| {
@@ -27,15 +36,15 @@ pub fn from_unix(secs: u64) -> String {
         .unwrap_or_default()
 }
 
-/// `--publish-at`: RFC 3339 with an offset, as Unix seconds.
-pub fn parse_publish_at(s: &str) -> Result<u64, CliError> {
+/// `--publish-at` or `--at`: RFC 3339 with an offset, as Unix seconds.
+pub fn parse_publish_at(flag: &str, s: &str) -> Result<u64, CliError> {
     let t: Timestamp = s.trim().parse().map_err(|_| {
         CliError::Usage(format!(
-            "--publish-at `{}` is not an RFC 3339 time with an offset (2027-01-05T18:00:00-05:00)",
+            "--{flag} `{}` is not an RFC 3339 time with an offset (2027-01-05T18:00:00-05:00)",
             crate::dto::one_line(s, 40)
         ))
     })?;
-    u64::try_from(t.as_second()).map_err(|_| CliError::Usage("--publish-at is before 1970".into()))
+    u64::try_from(t.as_second()).map_err(|_| CliError::Usage(format!("--{flag} is before 1970")))
 }
 
 /// A `--since`/`--until` day (YYYY-MM-DD, UTC) as Unix seconds at its start.
@@ -83,6 +92,16 @@ mod tests {
     }
 
     #[test]
+    fn a_scheduled_time_reads_as_a_number_or_as_text() {
+        let at = |v: serde_json::Value| either(&v).map(|t| t.to_string());
+        let want = Some("2027-01-15T08:00:00Z".to_string());
+        assert_eq!(at(1_800_000_000.into()), want);
+        assert_eq!(at("2027-01-15T08:00:00+0000".into()), want);
+        assert_eq!(at("soon".into()), None);
+        assert_eq!(at(serde_json::Value::Null), None);
+    }
+
+    #[test]
     fn days_are_utc_and_until_includes_its_day() {
         assert_eq!(
             day_start("since", "2027-01-15", false).unwrap(),
@@ -97,7 +116,13 @@ mod tests {
 
     #[test]
     fn publish_at_needs_an_offset() {
-        assert_eq!(parse_publish_at("2027-01-15T03:00:00-05:00").unwrap(), 1_800_000_000);
-        assert_eq!(parse_publish_at("2027-01-15T03:00:00").unwrap_err().exit_code(), 2);
+        assert_eq!(
+            parse_publish_at("at", "2027-01-15T03:00:00-05:00").unwrap(),
+            1_800_000_000
+        );
+        assert_eq!(
+            parse_publish_at("at", "2027-01-15T03:00:00").unwrap_err().exit_code(),
+            2
+        );
     }
 }

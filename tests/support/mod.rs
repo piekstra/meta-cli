@@ -141,6 +141,10 @@ pub struct State {
     pub blocked_at: Vec<String>,
     /// The same for every request after the first whose path contains this.
     pub blocked_after: Option<String>,
+    /// The same for every request after a write.
+    pub blocked_after_write: bool,
+    /// Every GET after a write answers code 190.
+    pub expired_after_write: bool,
     /// Threads fails to fetch the video.
     pub threads_fetch_fails: bool,
     /// The address Threads was last given for a video.
@@ -152,6 +156,22 @@ pub struct State {
     pub threads_container_fails: bool,
     /// The upload host refuses the bytes.
     pub upload_fails: bool,
+    /// The Page video is scheduled, this many seconds from now.
+    pub scheduled_in: Option<i64>,
+    /// The time the Page video was moved to, in Unix seconds.
+    pub moved_to: Option<i64>,
+    /// How a new time is answered.
+    pub moving: Moving,
+    /// Reads that still show the old time after a move.
+    pub move_lag: usize,
+    /// Another Page's id, as the one the video is from.
+    pub video_from: Option<String>,
+    /// How a DELETE is answered.
+    pub delete: Deletion,
+    /// Objects deleted.
+    pub deleted: Vec<String>,
+    /// Reads that still find an object after its deletion.
+    pub delete_lag: usize,
     /// The R2 bucket's objects by key.
     pub objects: BTreeMap<String, Object>,
     /// The bucket's public address answers this status to everything.
@@ -170,6 +190,38 @@ pub struct State {
     /// `r2/lifecycle.xml`: 404 for a bucket with none, 403 for a token that
     /// may not read it.
     pub lifecycle_status: Option<u16>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Moving {
+    #[default]
+    Works,
+    /// `{"success": false}`.
+    SaysNo,
+    /// The error Meta also gives for an object it does not have.
+    Unsupported,
+    /// `{"success": true}`, and the time stays.
+    Ignored,
+    /// A 500 with no error of Meta's, and the time stays.
+    ServerError,
+    /// Moved, and the answer is a 502.
+    LostAnswer,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Deletion {
+    #[default]
+    Works,
+    /// `{"success": false}`.
+    SaysNo,
+    /// An error, and the object stays.
+    Refused,
+    /// The error Meta also gives for an object it does not have.
+    Unsupported,
+    /// A 500 with no error of Meta's, and the object stays.
+    ServerError,
+    /// Deleted, and the first answer is a 502.
+    LostAnswer,
 }
 
 /// An object in the stand-in's R2 bucket.
@@ -244,6 +296,22 @@ impl Server {
 
     pub fn set(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.state.lock().unwrap());
+    }
+}
+
+/// A free port for a sign-in's listener, which the binary opens later. It is
+/// below the range the system gives out for port 0 (from 32768 on Linux), so
+/// no other test's server or connection can take it in between.
+fn login_port() -> u16 {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let base = std::process::id() as usize % 10_000;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(n < 10_000, "no free port for a sign-in");
+        let port = 20_000 + ((base + n) % 10_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
     }
 }
 
@@ -337,13 +405,16 @@ fn route(req: &Req, st: &mut State) -> (u16, Value) {
     let now_blocked = st
         .blocked_after
         .as_ref()
-        .is_some_and(|after| before.iter().any(|r| r.path.contains(after)));
+        .is_some_and(|after| before.iter().any(|r| r.path.contains(after)))
+        || (st.blocked_after_write && before.iter().any(|r| r.method != "GET"));
     if now_blocked || st.blocked_at.iter().any(|at| p.contains(at)) {
         let api = if p.starts_with("/threads") { "threads" } else { "graph" };
         return (400, fixture(&format!("{api}/error-access-blocked.json")));
     }
     if let Some(rest) = p.strip_prefix("/graph/v27.0") {
         let expired = st.expired && !rest.starts_with("/oauth");
+        let expired =
+            expired || (st.expired_after_write && req.method == "GET" && before.iter().any(|r| r.method != "GET"));
         if expired || st.expired_at.as_deref().is_some_and(|at| rest.ends_with(at)) {
             return (400, fixture("graph/error-expired-token.json"));
         }
@@ -412,6 +483,32 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
         return (400, fixture("graph/error-expired-token.json"));
     }
     let fields = req.q("fields").unwrap_or("");
+    let id = rest.trim_start_matches('/').to_string();
+    if st.deleted.contains(&id) {
+        if req.method == "GET" && st.delete_lag > 0 {
+            st.delete_lag -= 1;
+        } else {
+            return not_found();
+        }
+    } else if req.method == "DELETE" {
+        return match st.delete {
+            Deletion::SaysNo => (200, json!({"success": false})),
+            Deletion::Refused => (
+                400,
+                json!({"error": {"message": "This video cannot be deleted", "type": "OAuthException", "code": 100}}),
+            ),
+            Deletion::Unsupported => not_found(),
+            Deletion::ServerError => (500, json!({})),
+            Deletion::LostAnswer => {
+                st.deleted.push(id);
+                (502, json!({}))
+            }
+            Deletion::Works => {
+                st.deleted.push(id);
+                (200, json!({"success": true}))
+            }
+        };
+    }
     match (req.method.as_str(), rest) {
         ("GET", r) if r == page => (200, fixture("graph/page.json")),
         ("GET", r) if r == format!("{page}/posts") => (200, fixture("graph/fb-posts.json")),
@@ -463,7 +560,25 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
                 (200, fixture("graph/fb-video-ready.json"))
             }
         }
-        ("GET", "/300000000000002") => (200, fixture("graph/fb-video.json")),
+        ("POST", "/300000000000002") => move_post(req, st),
+        ("POST", r) if r == format!("{page}_200000000000002") => move_post(req, st),
+        ("GET", "/300000000000002") => {
+            let at = scheduled_at(st);
+            let mut v = match at {
+                Some(at) => {
+                    let mut v = fixture("graph/fb-video-scheduled.json");
+                    let at = at.strftime("%Y-%m-%dT%H:%M:%S+0000").to_string();
+                    v["scheduled_publish_time"] = at.clone().into();
+                    v["status"]["publishing_phase"]["publish_time"] = at.into();
+                    v
+                }
+                None => fixture("graph/fb-video.json"),
+            };
+            if let Some(from) = &st.video_from {
+                v["from"]["id"] = from.clone().into();
+            }
+            (200, v)
+        }
         ("GET", r) if r == format!("{page}_200000000000001/comments") => (
             200,
             with_replies(
@@ -478,7 +593,14 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
             let id = r.trim_start_matches('/');
             let posts = fixture("graph/fb-posts.json");
             match posts["data"].as_array().unwrap().iter().find(|p| p["id"] == id) {
-                Some(p) => (200, p.clone()),
+                Some(p) => {
+                    let mut p = p.clone();
+                    if let Some(at) = scheduled_at(st) {
+                        p["is_published"] = false.into();
+                        p["scheduled_publish_time"] = at.as_second().into();
+                    }
+                    (200, p)
+                }
                 None => not_found(),
             }
         }
@@ -491,6 +613,33 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
         }
         _ => not_found(),
     }
+}
+
+/// The scheduled post's time, a move included once it shows.
+fn scheduled_at(st: &mut State) -> Option<jiff::Timestamp> {
+    let lags = st.moved_to.is_some() && st.move_lag > 0;
+    st.move_lag -= usize::from(lags);
+    match st.moved_to.filter(|_| !lags) {
+        Some(t) => jiff::Timestamp::from_second(t).ok(),
+        None => st
+            .scheduled_in
+            .map(|secs| jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs)),
+    }
+}
+
+fn move_post(req: &Req, st: &mut State) -> (u16, Value) {
+    let (moves, answer) = match st.moving {
+        Moving::Works => (true, (200, json!({"success": true}))),
+        Moving::SaysNo => (false, (200, json!({"success": false}))),
+        Moving::Unsupported => (false, not_found()),
+        Moving::Ignored => (false, (200, json!({"success": true}))),
+        Moving::ServerError => (false, (500, json!({}))),
+        Moving::LostAnswer => (true, (502, json!({}))),
+    };
+    if moves {
+        st.moved_to = req.form("scheduled_publish_time").and_then(|t| t.parse().ok());
+    }
+    answer
 }
 
 /// A reply posted: remembered, so the next read of the thread shows it.
@@ -936,7 +1085,7 @@ impl Env {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("e2e-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = login_port();
         let env = Env {
             dir,
             server: Server::start(),
@@ -948,6 +1097,8 @@ impl Env {
 
     fn envs(&self) -> Vec<(&'static str, String)> {
         vec![
+            // The config's lock is under the home directory.
+            ("HOME", self.dir.join("home").display().to_string()),
             ("XDG_CONFIG_HOME", self.dir.join("config").display().to_string()),
             ("META_KEYCHAIN_SERVICE", "piekstra.meta.hermetic-tests".into()),
             ("META_TEST_ROOT", self.server.root.clone()),

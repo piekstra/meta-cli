@@ -114,6 +114,9 @@ pub struct Ctx {
     pub platform: Option<Platform>,
     /// The profile this run acts on, once `--profile` has been checked.
     pub profile: Option<ProfileName>,
+    /// Whether that profile adopted the pre-profiles sign-in, so its secrets
+    /// are the vault's bare entries.
+    pub adopted: bool,
 }
 
 impl Ctx {
@@ -123,6 +126,7 @@ impl Ctx {
             store_cfg: ConfigStore::new(BIN).with_override(config),
             platform,
             profile: None,
+            adopted: false,
         }
     }
 
@@ -132,6 +136,7 @@ impl Ctx {
         let file: Config = self.store_cfg.load()?;
         let name = pk_cli_config::profile::require(given, &file.profiles, BIN)?;
         crate::set_profile(name.as_str());
+        self.adopted = file.profiles.legacy_credential(&name).is_some();
         self.profile = Some(name);
         Ok(())
     }
@@ -173,34 +178,69 @@ impl Ctx {
         Ok(file)
     }
 
-    /// Save `cfg`, a view [`Ctx::config`] gave: this machine's settings at
-    /// the top level, and the account fields under the profile. Saving for
-    /// the adopted profile moves the old top-level account fields under its
-    /// name.
-    pub fn save_config(&self, cfg: &Config) -> Result<(), CliError> {
-        let Some(name) = &self.profile else {
-            return self.store_cfg.save(cfg);
-        };
-        let mut file = self.config_file()?;
-        file.graph_version = cfg.graph_version.clone();
-        file.redirect_page = cfg.redirect_page.clone();
-        file.port = cfg.port;
-        file.profiles.set_settings(name, &cfg.account())?;
-        if file.profiles.legacy_credential(name).is_some() && !file.account().is_empty() {
-            // The first write that moves the pre-profiles settings: keep the
-            // file as it was, for a rollback to 0.1.
-            crate::config::backup_pre_profiles(&self.store_cfg)?;
-            file.set_account(crate::config::Account::default());
+    /// Change the settings: `change` gets the view [`Ctx::config`] gives, of
+    /// the file as it is now, under the config's lock
+    /// (`ConfigStore::update`), and what it leaves is saved: this machine's
+    /// settings at the top level, the account fields under the profile. The
+    /// adopted profile's first change moves the old top-level account fields
+    /// under its name. Every config write but `profiles`' own goes through
+    /// here, so do the network, vault and prompt work before it, and re-check
+    /// in `change` what that work relied on. Fails, writing nothing, when the
+    /// profile is no longer the one `--profile` named at the start.
+    pub fn update_config<R>(&self, change: impl FnOnce(&mut Config) -> Result<R, CliError>) -> Result<R, CliError> {
+        self.store_cfg.update(|file: &mut Config| {
+            let Some(name) = &self.profile else {
+                return change(file);
+            };
+            self.still_ours(file)?;
+            let was = account_of(file, name)?;
+            let mut view = file.clone();
+            view.set_account(was.clone());
+            let out = change(&mut view)?;
+            let now = view.account();
+            file.graph_version = view.graph_version;
+            file.redirect_page = view.redirect_page;
+            file.port = view.port;
+            if now != was {
+                if self.adopted && !file.account().is_empty() {
+                    // The first write that moves the pre-profiles settings:
+                    // keep the file as it was, for a rollback to 0.1.
+                    crate::config::backup_pre_profiles(&self.store_cfg)?;
+                    file.set_account(crate::config::Account::default());
+                }
+                file.profiles.set_settings(name, &now)?;
+            }
+            Ok(out)
+        })
+    }
+
+    /// Whether the profile is still configured as it was when this run
+    /// began: there, and keeping its secrets where [`Ctx::store`] looks.
+    fn still_ours(&self, file: &Config) -> Result<(), CliError> {
+        let name = self.profile()?;
+        if file.profiles.contains(name) && file.profiles.legacy_credential(name).is_some() == self.adopted {
+            return Ok(());
         }
-        self.store_cfg.save(&file)
+        Err(CliError::Other(format!(
+            "profile `{name}` was removed or renamed by another command meanwhile"
+        ))
+        .with_remedy(format!(
+            "`{BIN} profiles list` names the profiles there are; then run this again"
+        )))
+    }
+
+    /// [`Ctx::still_ours`] read afresh: before a secret is stored at the end
+    /// of something long (a sign-in, a secret typed in), so it is not left
+    /// in the vault under a name that is gone.
+    pub fn check_profile(&self) -> Result<(), CliError> {
+        self.still_ours(&self.config_file()?)
     }
 
     /// The vault, with this run's profile's entries. Opening it reads no
     /// keychain item.
     pub fn store(&self) -> Result<Store, CliError> {
         let name = self.profile()?;
-        let adopted = self.config_file()?.profiles.legacy_credential(name).is_some();
-        Store::open(if adopted { None } else { Some(name.as_str()) })
+        Store::open(if self.adopted { None } else { Some(name.as_str()) })
     }
 
     /// The renewal lock: meta's own, or a test's beside its config.
@@ -347,5 +387,49 @@ mod tests {
         for bad in ["", "12a", "../x", "1 2", "_1", "1_"] {
             assert_eq!(check_id(bad, "post").unwrap_err().exit_code(), 2);
         }
+    }
+
+    fn ctx(dir: &std::path::Path, profile: &str) -> Ctx {
+        let mut c = Ctx::new(CommonArgs::default(), None, None);
+        c.store_cfg = ConfigStore::new(BIN)
+            .with_override(Some(dir.join("config.json")))
+            .with_lock_dir(dir);
+        c.profile = Some(ProfileName::parse(profile).unwrap());
+        c
+    }
+
+    /// A change is made to the file as it is when it lands, and a profile
+    /// removed, or adopted under the same name, meanwhile is not written to.
+    #[test]
+    fn a_change_keeps_what_others_wrote_and_refuses_a_profile_that_is_gone() {
+        let dir = std::env::temp_dir().join(format!("meta-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (work, home) = (ctx(&dir, "work"), ctx(&dir, "home"));
+        let add = |n: &str| {
+            let n = ProfileName::parse(n).unwrap();
+            work.store_cfg.update(|c: &mut Config| Ok(c.profiles.add(n))).unwrap();
+        };
+        add("work");
+        add("home");
+        // Both read before either writes.
+        let _ = (work.config().unwrap(), home.config().unwrap());
+        work.update_config(|c| c.set("page", "One")).unwrap();
+        home.update_config(|c| c.set("page", "Two")).unwrap();
+        assert_eq!(work.config().unwrap().page.as_deref(), Some("One"));
+        assert_eq!(home.config().unwrap().page.as_deref(), Some("Two"));
+
+        let gone = ProfileName::parse("work").unwrap();
+        work.store_cfg
+            .update(|c: &mut Config| Ok(c.profiles.remove(&gone)))
+            .unwrap();
+        assert!(work.check_profile().is_err());
+        assert!(work.update_config(|c| c.set("page", "Three")).is_err());
+        work.store_cfg
+            .update(|c: &mut Config| c.profiles.adopt_legacy(gone.clone(), store::FACEBOOK))
+            .unwrap();
+        assert!(work.update_config(|c| c.set("page", "Three")).is_err());
+        assert_eq!(work.config_file().unwrap().profiles.names().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

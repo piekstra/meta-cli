@@ -1,0 +1,40 @@
+{
+  "id": "300000000000002",
+  "description": "A winter cabin with its own tune",
+  "created_time": "2027-01-05T18:00:00+0000",
+  "permalink_url": "/reel/300000000000002/",
+  "published": false,
+  "scheduled_publish_time": "2027-01-06T18:00:00+0000",
+  "from": {
+    "name": "Example Studio",
+    "id": "100000000000001"
+  },
+  "status": {
+    "video_status": "ready",
+    "uploading_phase": {
+      "status": "complete",
+      "bytes_transferred": 4096
+    },
+    "processing_phase": {
+      "status": "complete"
+    },
+    "publishing_phase": {
+      "status": "complete",
+      "publish_status": "scheduled",
+      "publish_time": "2027-01-06T18:00:00+0000"
+    }
+  },
+  "likes": {
+    "data": [],
+    "summary": {
+      "total_count": 0
+    }
+  },
+  "comments": {
+    "data": [],
+    "summary": {
+      "order": "ranked",
+      "total_count": 0
+    }
+  }
+}
