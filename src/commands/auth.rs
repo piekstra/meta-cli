@@ -667,7 +667,7 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
         // The copy for a rollback names the same accounts.
         config::remove_pre_profiles(&ctx.store_cfg)?;
     }
-    let key_removed = a.forget && clear_if_last(ctx, &store, &lock)?;
+    let key_removed = a.forget && clear_if_last(ctx, &store)?;
     output::emit(
         ctx.json(),
         "auth-logout",
@@ -723,28 +723,19 @@ fn forget_accounts(ctx: &Ctx, store: &Store, fb: bool, th: bool) -> Result<(), C
 }
 
 /// Remove the vault's key once no entry at all is left in the vault; whether
-/// it did. Any file there counts, whoever's it is: a profile's, a sign-in's
-/// from before profiles, one that a rename moved and never recorded, or one
-/// that no longer decrypts. The count and the clear run in one hold of the
-/// lock every sign-in and secret write takes, so one stored meanwhile is
-/// never cleared. `hold`, not `forget`, which deletes without the lock when
-/// another process has it: this reaches past the profile.
-fn clear_if_last(ctx: &Ctx, store: &Store, lock: &RefreshLock) -> Result<bool, CliError> {
-    let left = lock.hold(|| {
-        let left = store.entries_left()?;
-        if left == 0 {
-            store.clear()?;
-        }
-        Ok(left)
-    })?;
-    if left > 0 && !super::profiles::anything_kept(&ctx.config_file()?, store.vault())? {
+/// it did. Any file there counts, whoever's it is
+/// (`Vault::clear_if_empty`), so a note says where the files are when no
+/// profile uses them.
+fn clear_if_last(ctx: &Ctx, store: &Store) -> Result<bool, CliError> {
+    let removed = store.vault().clear_if_empty()?;
+    if !removed && !super::profiles::anything_kept(&ctx.config_file()?, store.vault())? {
         ctx.note(format!(
-            "note: the vault keeps its key, as {left} file(s) that no profile uses are still in {}; \
-             with nothing there you need, remove them and run this again",
+            "note: the vault keeps its key, as files that no profile uses are still in {}; with nothing there \
+             you need, remove them and run this again",
             store.vault().dir().display()
         ));
     }
-    Ok(left == 0)
+    Ok(removed)
 }
 
 fn set_app(ctx: &Ctx, a: &SetAppArgs) -> Result<(), CliError> {
@@ -864,36 +855,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Another profile's secret stored by whoever holds the lock when the
-    /// clear asks for it: seen, and kept.
+    /// The key goes only with the last entry: another profile's keeps it, and
+    /// so does one nobody points to.
     #[test]
-    fn a_logout_never_clears_what_another_profile_stores_meanwhile() {
+    fn a_logout_clears_the_vault_only_when_nothing_is_left() {
         let (dir, ctx, store) = two_profiles("clear");
-        let lock = RefreshLock::at(dir.join("token-refresh.lock"));
-        let home = store.clone().for_profile(Some("home"));
-        let (held, holding) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                lock.hold(|| {
-                    held.send(()).unwrap();
-                    std::thread::sleep(Duration::from_millis(300));
-                    home.set_secret(store::APP_SECRET, &Secret::new("synthetic"))
-                })
-                .unwrap();
-            });
-            holding.recv().unwrap();
-            assert!(!clear_if_last(&ctx, &store, &lock).unwrap());
-        });
-        assert!(home.has(store::APP_SECRET).unwrap());
-        home.delete(store::APP_SECRET).unwrap();
+        for other in ["home", "job"] {
+            // `job` is no profile: a rename moved its entry and did not commit.
+            let other = store.clone().for_profile(Some(other));
+            other.set_secret(store::THREADS, &Secret::new("synthetic")).unwrap();
+            assert!(!clear_if_last(&ctx, &store).unwrap());
+            assert_eq!(other.secret(store::THREADS).unwrap().unwrap().expose(), "synthetic");
+            other.delete(store::THREADS).unwrap();
+        }
+        assert!(clear_if_last(&ctx, &store).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // An entry nobody points to: a rename moved it and did not commit.
-        let orphan = store.clone().for_profile(Some("job"));
-        orphan.set_secret(store::THREADS, &Secret::new("synthetic")).unwrap();
-        assert!(!clear_if_last(&ctx, &store, &lock).unwrap());
-        assert!(orphan.has(store::THREADS).unwrap());
-        orphan.delete(store::THREADS).unwrap();
-        assert!(clear_if_last(&ctx, &store, &lock).unwrap());
+    /// Another profile's sign-in stored while a logout clears still reads:
+    /// it keeps the key, or is sealed with a new one.
+    #[test]
+    fn a_sign_in_stored_during_a_clear_still_reads() {
+        let (dir, ctx, store) = two_profiles("race");
+        let home = store.clone().for_profile(Some("home"));
+        for _ in 0..20 {
+            std::thread::scope(|s| {
+                s.spawn(|| home.set_secret(store::THREADS, &Secret::new("synthetic")).unwrap());
+                s.spawn(|| clear_if_last(&ctx, &store).unwrap());
+            });
+            assert_eq!(home.secret(store::THREADS).unwrap().unwrap().expose(), "synthetic");
+            home.delete(store::THREADS).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

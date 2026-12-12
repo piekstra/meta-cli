@@ -24,14 +24,13 @@
   --profile <NAME>`, `hosting status`).
 - `auth logout --forget` removes the profile's sign-ins, app secrets and R2
   token, and the vault's key only once no entry at all is left in the vault,
-  one that no profile points to included (`key_removed` in its JSON). The check and the clear run under the lock
-  every sign-in and secret write takes.
+  one that no profile points to included (`key_removed` in its JSON).
 - Messages that name a command include the profile
   (`meta --profile work auth login`).
 
 ### Added
 
-- `meta profiles list|add|rename|remove|adopt` (cli-common v0.50.0).
+- `meta profiles list|add|rename|remove|adopt` (cli-common v0.51.0).
   A profile's settings are `profiles.<name>` in the config; its secrets are
   vault entries `<name>/…` under the vault's one Keychain item, so a new
   profile adds no Keychain item.
@@ -70,7 +69,7 @@ keeps its entries under `<name>/…`, which 0.1 does not read.
 
 ### Other
 
-- cli-common v0.50.0, from v0.46.0.
+- cli-common v0.51.0, from v0.46.0.
 - Every config write is one locked read-modify-write, so two commands at once
   both land. A command that waits 10 s for the lock
   (`~/.config/meta/config.json.lock`) is exit 5, with nothing written. A

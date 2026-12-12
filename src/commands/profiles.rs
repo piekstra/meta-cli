@@ -142,7 +142,7 @@ impl ProfileHost for Host<'_> {
 /// Whether any profile, or the pre-profiles sign-in (adopted or not), still
 /// keeps an entry in the vault. Looks for the entries' files and reads no
 /// keychain item. An entry nobody points to is not seen
-/// ([`store::Store::entries_left`] counts those too).
+/// (`Vault::clear_if_empty` counts those too).
 pub fn anything_kept(cfg: &Config, vault: &Vault) -> Result<bool, CliError> {
     let mut prefixes = vec![String::new()];
     for name in cfg.profiles.names() {
