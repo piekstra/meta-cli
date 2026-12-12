@@ -1,4 +1,4 @@
-//! `meta posts list|get|create|publish|delete`.
+//! `meta posts list|get|create|publish|reschedule|delete`.
 //!
 //! Instagram Reels and Threads videos go through a container: create it,
 //! let Meta fetch or receive the video and process it, then publish it.
@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use super::setup::strip_nulls;
 use super::sources::Signed;
 use super::{check_id, to_json, Ctx};
-use crate::cli::{CreateArgs, DeleteArgs, FacebookKind, GetArgs, ListArgs, PostsCmd, PublishArgs};
+use crate::cli::{CreateArgs, DeleteArgs, FacebookKind, GetArgs, ListArgs, PostsCmd, PublishArgs, RescheduleArgs};
 use crate::config::R2Settings;
 use crate::dto::{one_line, Post, PostCreate};
 use crate::graph::{self, Api, Which, REFUSED};
@@ -36,8 +36,8 @@ use crate::{facebook, instagram, now, r2, sigv4, store, threads, time, upload, B
 /// Between two reads of a container's or a video's processing state.
 const POLL: Duration = Duration::from_secs(10);
 
-/// How many times a deleted post is read before it counts as still there.
-const GONE_READS: u32 = 3;
+/// How many times a changed or deleted post is read for the change to show.
+const CHANGE_READS: u32 = 3;
 
 /// A post due within this many seconds counts as going out: a deletion is
 /// tried up to three times, with waits of up to 30 seconds between.
@@ -88,6 +88,7 @@ pub fn run(ctx: &Ctx, cmd: &PostsCmd) -> Result<(), CliError> {
         PostsCmd::Create(a) => create(ctx, a),
         PostsCmd::Publish(a) => publish(ctx, a),
         PostsCmd::Delete(a) => delete(ctx, a),
+        PostsCmd::Reschedule(a) => reschedule(ctx, a),
     }
 }
 
@@ -585,21 +586,13 @@ fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
     }
     let publish_at = match &a.publish_at {
         Some(s) => {
-            let at = time::parse_publish_at(s)?;
-            let now = crate::now();
-            let reel = facebook_as == Some(FacebookKind::Reel);
-            let (most, said) = if reel {
-                (29 * 86400, "29 days")
+            let at = time::parse_publish_at("publish-at", s)?;
+            let window = if facebook_as == Some(FacebookKind::Reel) {
+                REEL_WINDOW
             } else {
-                (180 * 86400, "6 months")
+                VIDEO_WINDOW
             };
-            if at <= now + 600 || at >= now + most {
-                return Err(CliError::Usage(format!(
-                    "--publish-at is {}; Facebook schedules a {} from 10 minutes to {said} ahead",
-                    time::from_unix(at),
-                    if reel { "Reel" } else { "Page video" }
-                )));
-            }
+            in_window("publish-at", at, &window)?;
             Some(at)
         }
         None => None,
@@ -1328,6 +1321,240 @@ fn publish(ctx: &Ctx, a: &PublishArgs) -> Result<(), CliError> {
     emit_created(ctx, Value::Object(v))
 }
 
+// ---------------------------------------------------------------- reschedule
+
+const DAY: u64 = 86_400;
+
+/// How far ahead Facebook schedules a kind of post, from 10 minutes on.
+struct Window {
+    what: &'static str,
+    most: u64,
+    said: &'static str,
+}
+
+const REEL_WINDOW: Window = Window {
+    what: "Reel",
+    most: 29 * DAY,
+    said: "29 days",
+};
+const VIDEO_WINDOW: Window = Window {
+    what: "Page video",
+    most: 180 * DAY,
+    said: "6 months",
+};
+const POST_WINDOW: Window = Window {
+    what: "post",
+    most: 30 * DAY,
+    said: "30 days",
+};
+
+fn in_window(flag: &str, at: u64, w: &Window) -> Result<(), CliError> {
+    let now = now();
+    if at <= now + 600 || at >= now + w.most {
+        return Err(CliError::Usage(format!(
+            "--{flag} is {}; Facebook schedules a {} from 10 minutes to {} ahead",
+            time::from_unix(at),
+            w.what,
+            w.said
+        )));
+    }
+    Ok(())
+}
+
+/// Exit 6 before the Keychain or Meta is read, when nobody can be asked.
+fn confirmable(ctx: &Ctx, sure: bool, what: &str) -> Result<(), CliError> {
+    confirm::require_confirmable(sure, ctx.common.interactive(), what)
+}
+
+fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
+    let platform = ctx.need_platform("posts reschedule")?;
+    if platform != Platform::Facebook {
+        return Err(CliError::Usage(format!(
+            "{} has no scheduled posts; only Facebook schedules",
+            platform.title()
+        )));
+    }
+    check_id(&a.id, "post")?;
+    let at = time::parse_publish_at("at", &a.at)?;
+    // The widest window, before anything is read; the post's own after.
+    if at <= now() + 600 || at >= now() + VIDEO_WINDOW.most {
+        return Err(CliError::Usage(format!(
+            "--at is {}; Facebook schedules from 10 minutes to at most {} ahead, less for a Reel or a post",
+            time::from_unix(at),
+            VIDEO_WINDOW.said
+        )));
+    }
+    confirmable(ctx, a.force || a.dry_run, &format!("move Facebook post {}", a.id))?;
+    let signed = Signed::open(ctx)?;
+    let (api, s) = signed.graph_page_api()?;
+    let m = ours(&api, &s.page_id, &a.id)?;
+    let post = as_post(&m, &a.id)?;
+    still_scheduled(&m, &a.id)?;
+    let window = match post.kind.as_deref() {
+        Some("reel") => REEL_WINDOW,
+        Some("video") => VIDEO_WINDOW,
+        _ => POST_WINDOW,
+    };
+    in_window("at", at, &window)?;
+
+    let new = time::from_unix(at);
+    let old = post.scheduled_at.clone().unwrap_or_default();
+    let prompt = format!(
+        "move the scheduled Facebook post {} from {old} to {new}: \"{}\"",
+        a.id,
+        one_line(post.caption.as_deref().unwrap_or(""), 60)
+    );
+    let mut v = Map::new();
+    v.insert("platform".into(), platform.name().into());
+    v.insert("id".into(), a.id.clone().into());
+    v.insert("status".into(), if a.dry_run { "dry_run" } else { "scheduled" }.into());
+    v.insert("dry_run".into(), a.dry_run.into());
+    v.insert("was_scheduled_at".into(), old.into());
+    v.insert("scheduled_at".into(), new.clone().into());
+    for (k, x) in [("url", post.url), ("caption", post.caption)] {
+        if let Some(x) = x {
+            v.insert(k.into(), x.into());
+        }
+    }
+    let already = scheduled_for(&m) == Some(at);
+    v.insert("already".into(), already.into());
+    if a.dry_run {
+        let would = if already {
+            format!("send nothing: {} is already scheduled for {new}", a.id)
+        } else {
+            prompt
+        };
+        v.insert("would".into(), would.into());
+        return emit_moved(ctx, Value::Object(v));
+    }
+    if already {
+        v.insert("verified".into(), true.into());
+        return emit_moved(ctx, Value::Object(v));
+    }
+    confirm::gate(&ctx.common, a.force, &prompt)?;
+    // The question may have waited long for its answer.
+    if !a.force {
+        still_scheduled(&ours(&api, &s.page_id, &a.id)?, &a.id)?;
+        in_window("at", at, &window)?;
+    }
+
+    let form = [("scheduled_publish_time", at.to_string())];
+    let refused = match api.post(&format!("/{}", a.id), &form) {
+        Ok(r) if r["success"] == false => {
+            Some(CliError::Upstream(format!("Facebook did not move {}", a.id)).because(REFUSED))
+        }
+        Ok(_) => None,
+        Err(e) if e.is_auth() => return Err(e),
+        Err(e) => Some(e),
+    };
+    // Meta's refusal leaves nothing on its way. After any other failure the
+    // move may have been made and not show yet.
+    let said_no = refused
+        .as_ref()
+        .is_some_and(|e| e.exit_code() == 4 || e.reason() == Some(REFUSED));
+    match (moved(&api, &s.page_id, &a.id, at, !said_no), refused) {
+        (Ok(None), _) => {
+            v.insert("verified".into(), true.into());
+        }
+        (Err(read), Some(_)) if graph::is_blocked(&read) => return Err(read),
+        (Ok(Some(now_is)), e) => {
+            let said = e.as_ref().map_or("Facebook said it moved it", |e| e.message());
+            let what = format!("{} was not moved to {new}; it is {now_is}: {said}", a.id);
+            let why = match &e {
+                // Meta refuses a change it does not support as it does one
+                // of an object it does not have.
+                Some(e) if e.exit_code() == 4 => Some(REFUSED),
+                Some(e) => e.reason(),
+                None => None,
+            };
+            let fix = e.as_ref().and_then(CliError::remedy).map_or_else(
+                || {
+                    format!(
+                        "`{BIN} posts get {} --platform facebook` shows how it stands; move it in Meta Business Suite",
+                        a.id
+                    )
+                },
+                str::to_string,
+            );
+            return Err(because(CliError::Upstream(what), why).with_remedy(fix));
+        }
+        (Err(read), Some(e)) => {
+            let what = format!(
+                "{} may or may not have moved: {}; and reading it back failed: {}",
+                a.id,
+                e.message(),
+                read.message()
+            );
+            let why = read.reason().or_else(|| e.reason());
+            return Err(because(CliError::Upstream(what), why)
+                .with_remedy(format!("`{BIN} posts get {} --platform facebook` shows its time", a.id)));
+        }
+        (Err(e), None) => {
+            v.insert("verified".into(), false.into());
+            warn_unread(&mut v, "Facebook said it moved it, but reading it back failed", &e);
+        }
+    }
+    emit_moved(ctx, Value::Object(v))
+}
+
+fn scheduled_for(m: &Value) -> Option<u64> {
+    time::either(&m["scheduled_publish_time"]).and_then(|t| u64::try_from(t.as_second()).ok())
+}
+
+fn still_scheduled(m: &Value, id: &str) -> Result<(), CliError> {
+    match facebook::stage(m, (now() + DUE) as i64) {
+        facebook::Stage::Scheduled => Ok(()),
+        facebook::Stage::Draft => Err(CliError::Usage(format!("{id} is a draft, with no time to move"))),
+        facebook::Stage::Published => Err(CliError::Usage(format!(
+            "{id} is already published, or goes out within two minutes"
+        ))
+        .because(PUBLISHED)),
+    }
+}
+
+/// `None` once the post is scheduled for `at`; otherwise how it stands.
+/// `wait` reads it again for a change that has yet to show.
+fn moved(
+    api: &Api<'_, BlockingTransport>,
+    page: &str,
+    id: &str,
+    at: u64,
+    wait: bool,
+) -> Result<Option<String>, CliError> {
+    let reads = if wait { CHANGE_READS } else { 1 };
+    for n in 1..=reads {
+        let m = ours(api, page, id)?;
+        match (facebook::stage(&m, now() as i64), scheduled_for(&m)) {
+            (facebook::Stage::Scheduled, Some(t)) if t == at => return Ok(None),
+            (facebook::Stage::Scheduled, Some(t)) if n == reads => {
+                return Ok(Some(format!("scheduled for {}", time::from_unix(t))))
+            }
+            (stage, _) if n == reads => return Ok(Some(stage.name().to_string())),
+            _ => std::thread::sleep(poll_interval()),
+        }
+    }
+    unreachable!("the last read returns")
+}
+
+fn emit_moved(ctx: &Ctx, v: Value) -> Result<(), CliError> {
+    output::emit(ctx.json(), "post-reschedule", v, |v| {
+        let id = v["id"].as_str().unwrap_or("-");
+        let at = v["scheduled_at"].as_str().unwrap_or("-");
+        match v["would"].as_str() {
+            Some(w) => println!("Dry run: would {w}. Nothing was changed."),
+            None if v["already"] == true => println!("The Facebook post {id} is already scheduled for {at}."),
+            None => println!(
+                "Moved the Facebook post {id} from {} to {at}.",
+                v["was_scheduled_at"].as_str().unwrap_or("-")
+            ),
+        }
+        if let Some(w) = v["warning"].as_str() {
+            eprintln!("warning: {w}");
+        }
+    });
+    Ok(())
+}
+
 // ---------------------------------------------------------------- delete
 
 fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
@@ -1339,17 +1566,12 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         )));
     }
     check_id(&a.id, "post")?;
+    confirmable(ctx, a.force || a.dry_run, &format!("delete Facebook post {}", a.id))?;
     let signed = Signed::open(ctx)?;
     let (api, s) = signed.graph_page_api()?;
     let path = format!("/{}", a.id);
     let m = ours(&api, &s.page_id, &a.id)?;
-    let video = !a.id.contains('_');
-    let post = if video {
-        facebook::video_post(&m)
-    } else {
-        facebook::post(&m)
-    }
-    .ok_or_else(|| CliError::Upstream(format!("Facebook answered the read of {} with no post in it", a.id)))?;
+    let post = as_post(&m, &a.id)?;
     let stage = allowed(&m, a)?;
 
     let mut v = Map::new();
@@ -1397,7 +1619,16 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         Err(e) if e.is_auth() => return Err(e),
         Err(e) => Some(e),
     };
-    match (gone(&api, &path, refused.is_none()), refused) {
+    // Only a refusal is read once. "No such object" may be the second try of
+    // a deletion that worked and whose answer was lost.
+    match (
+        gone(
+            &api,
+            &path,
+            refused.as_ref().and_then(CliError::reason) != Some(REFUSED),
+        ),
+        refused,
+    ) {
         (Ok(true), _) => {
             v.insert("verified".into(), true.into());
         }
@@ -1407,7 +1638,8 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         (Ok(false), Some(e)) => {
             let what = format!("{} is still on Facebook, not deleted: {}", a.id, e.message());
             let why = if e.exit_code() == 4 { Some(REFUSED) } else { e.reason() };
-            return Err(because(CliError::Upstream(what), why));
+            let fix = e.remedy().map_or_else(|| still_there(&a.id), str::to_string);
+            return Err(because(CliError::Upstream(what), why).with_remedy(fix));
         }
         (Err(read), Some(e)) => {
             let what = format!(
@@ -1443,6 +1675,16 @@ fn because(e: CliError, why: Option<Reason>) -> CliError {
 
 fn still_there(id: &str) -> String {
     format!("`{BIN} posts get {id} --platform facebook` is exit 4 once it is gone; otherwise delete it on Facebook")
+}
+
+/// What [`ours`] read, as a post.
+fn as_post(m: &Value, id: &str) -> Result<Post, CliError> {
+    if id.contains('_') {
+        facebook::post(m)
+    } else {
+        facebook::video_post(m)
+    }
+    .ok_or_else(|| CliError::Upstream(format!("Facebook answered the read of {id} with no post in it")))
 }
 
 /// The post as Facebook has it, when it is the Page's own. A Page post's id
@@ -1482,7 +1724,7 @@ fn allowed(m: &Value, a: &DeleteArgs) -> Result<facebook::Stage, CliError> {
 /// Whether Facebook no longer has the object. `wait` reads it again for one
 /// that a deletion has yet to reach.
 fn gone(api: &Api<'_, BlockingTransport>, path: &str, wait: bool) -> Result<bool, CliError> {
-    let reads = if wait { GONE_READS } else { 1 };
+    let reads = if wait { CHANGE_READS } else { 1 };
     for n in 1..=reads {
         match api.get(path, &[("fields", "id".to_string())]) {
             Err(e) if e.exit_code() == 4 => return Ok(true),

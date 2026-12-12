@@ -27,7 +27,7 @@ pub const FACEBOOK_SCOPES: &[Scope] = &[
     },
     Scope {
         name: "pages_manage_posts",
-        for_what: "post Reels and videos to the Page, and delete its posts",
+        for_what: "post Reels and videos to the Page, and move or delete its posts",
     },
     Scope {
         name: "pages_manage_engagement",

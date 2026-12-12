@@ -200,6 +200,11 @@ So a calendar of posts runs `meta posts create` from our own scheduler at each
 Instagram and Threads time, and hands Facebook its time with `--publish-at`
 (alias `--schedule`), an RFC 3339 time with its offset.
 
+`meta posts reschedule <ID> --at <TIME> -p facebook` moves a scheduled
+Facebook post. It reads the post first, refuses one that is already published
+or due within two minutes, and a time outside Facebook's window, asks unless `--force`, and reads the new
+time back. `--dry-run` only reads.
+
 `meta posts delete <ID> -p facebook` (alias `cancel`) takes back a scheduled
 Facebook post, by the id `posts create` printed. It reads the post first,
 refuses one that is already published, or due within two minutes, unless
