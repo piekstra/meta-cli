@@ -47,7 +47,8 @@ pub enum Command {
     /// account and the Threads profile (account-list/v1).
     #[command(subcommand)]
     Accounts(AccountsCmd),
-    /// Our posts: list them with their counts, read one, post a video.
+    /// Our posts: list them with their counts, read one, post a video,
+    /// delete a Facebook post.
     #[command(subcommand)]
     Posts(PostsCmd),
     /// Comments on our posts: read a thread, find the ones waiting for an
@@ -172,6 +173,12 @@ pub enum PostsCmd {
     /// Publish a container `posts create --hold` prepared (Instagram,
     /// Threads) (post-create/v1). Asks first unless --force.
     Publish(PublishArgs),
+    /// Delete a Facebook post of ours, a scheduled one before it goes out
+    /// (post-delete/v1). Reads it first, refuses one already published, or due
+    /// within two minutes, without --published, and reads it again to see it
+    /// gone. Asks first unless --force.
+    #[command(visible_alias = "cancel")]
+    Delete(DeleteArgs),
 }
 
 #[derive(Args, Debug)]
@@ -277,6 +284,24 @@ pub struct PublishArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Publish without asking (required with --json or without a terminal).
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DeleteArgs {
+    /// The post's id, as `posts create` or `posts list` printed it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Delete it even if it is already published, with its views, likes and
+    /// comments.
+    #[arg(long)]
+    pub published: bool,
+    /// Read the post and show what would be deleted, without deleting it.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Delete without asking (required with --json or without a terminal).
+    /// Does not stand in for --published.
     #[arg(long)]
     pub force: bool,
 }

@@ -109,6 +109,26 @@ through the R2 bucket (`hosting set-r2`):
 | `draft` | `--hold`: processed and waiting; `posts publish <container_id>` within 24 hours |
 | `dry_run` | checked and not sent: the extras `would`, and the video's `width`, `height` and `seconds` |
 
+## Deleting a post
+
+`post-delete/v1` is `{schema, platform, id, status, dry_run, was}` with
+`url`, `scheduled_at`, `published_at`, `caption`, `would`, `verified`,
+`warning` and `warning_reason` when they have a value. It is meta's own
+document, not one of the profile's. Facebook only.
+
+| Field | |
+|---|---|
+| `status` | `deleted`, or `dry_run`: the post was read and not deleted, and `would` says what would be |
+| `was` | `scheduled`, `draft` or `published` when it was read; `published` also when its time had come, or Facebook did not say |
+| `verified` | `true`: Facebook no longer has the post. `false`: Facebook said it deleted it and the read after that failed, as `warning` and `warning_reason` say |
+
+A published post without `--published` is exit 2, reason
+`already_published`, and so is a scheduled one due within two minutes. A post
+Facebook does not have is exit 4. Exit 5 means the post may still be there:
+Facebook refused, said it deleted the post and still shows it, or neither
+the deletion nor the read after it gave an answer to go by. `--force`
+answers the question and does not stand in for `--published`.
+
 ## Accounts
 
 `account-list/v1` is `{schema, items: [Account], warnings?}`.
@@ -163,6 +183,6 @@ and what it had read by then is not reported.
 Exit 3 from `posts create` means nothing was published. Once Facebook has
 taken a post, a sign-in it then refuses, or a block, is `status: processing`
 with `verified: false` and a `warning`, exit 0, so that nobody sends the post
-again. Any post or reply that went out just before a block says so the same
-way: exit 0 with `warning_reason: access_blocked`, which a caller should
+again. Any post or reply that went out, or post that was deleted, just
+before a block says so the same way: exit 0 with `warning_reason: access_blocked`, which a caller should
 answer as it does the error, by making no more calls.

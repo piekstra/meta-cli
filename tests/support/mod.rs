@@ -141,6 +141,10 @@ pub struct State {
     pub blocked_at: Vec<String>,
     /// The same for every request after the first whose path contains this.
     pub blocked_after: Option<String>,
+    /// The same for every request after a DELETE.
+    pub blocked_after_delete: bool,
+    /// Every GET after a DELETE answers code 190.
+    pub expired_after_delete: bool,
     /// Threads fails to fetch the video.
     pub threads_fetch_fails: bool,
     /// The address Threads was last given for a video.
@@ -152,6 +156,16 @@ pub struct State {
     pub threads_container_fails: bool,
     /// The upload host refuses the bytes.
     pub upload_fails: bool,
+    /// The Page video is scheduled, this many seconds from now.
+    pub scheduled_in: Option<i64>,
+    /// Another Page's id, as the one the video is from.
+    pub video_from: Option<String>,
+    /// How a DELETE is answered.
+    pub delete: Deletion,
+    /// Objects deleted.
+    pub deleted: Vec<String>,
+    /// Reads that still find an object after its deletion.
+    pub delete_lag: usize,
     /// The R2 bucket's objects by key.
     pub objects: BTreeMap<String, Object>,
     /// The bucket's public address answers this status to everything.
@@ -170,6 +184,22 @@ pub struct State {
     /// `r2/lifecycle.xml`: 404 for a bucket with none, 403 for a token that
     /// may not read it.
     pub lifecycle_status: Option<u16>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Deletion {
+    #[default]
+    Works,
+    /// `{"success": false}`.
+    SaysNo,
+    /// An error, and the object stays.
+    Refused,
+    /// The error Meta also gives for an object it does not have.
+    Unsupported,
+    /// A 500 with no error of Meta's, and the object stays.
+    ServerError,
+    /// Deleted, and the first answer is a 502.
+    LostAnswer,
 }
 
 /// An object in the stand-in's R2 bucket.
@@ -337,13 +367,16 @@ fn route(req: &Req, st: &mut State) -> (u16, Value) {
     let now_blocked = st
         .blocked_after
         .as_ref()
-        .is_some_and(|after| before.iter().any(|r| r.path.contains(after)));
+        .is_some_and(|after| before.iter().any(|r| r.path.contains(after)))
+        || (st.blocked_after_delete && before.iter().any(|r| r.method == "DELETE"));
     if now_blocked || st.blocked_at.iter().any(|at| p.contains(at)) {
         let api = if p.starts_with("/threads") { "threads" } else { "graph" };
         return (400, fixture(&format!("{api}/error-access-blocked.json")));
     }
     if let Some(rest) = p.strip_prefix("/graph/v27.0") {
         let expired = st.expired && !rest.starts_with("/oauth");
+        let expired =
+            expired || (st.expired_after_delete && req.method == "GET" && before.iter().any(|r| r.method == "DELETE"));
         if expired || st.expired_at.as_deref().is_some_and(|at| rest.ends_with(at)) {
             return (400, fixture("graph/error-expired-token.json"));
         }
@@ -412,6 +445,32 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
         return (400, fixture("graph/error-expired-token.json"));
     }
     let fields = req.q("fields").unwrap_or("");
+    let id = rest.trim_start_matches('/').to_string();
+    if st.deleted.contains(&id) {
+        if req.method == "GET" && st.delete_lag > 0 {
+            st.delete_lag -= 1;
+        } else {
+            return not_found();
+        }
+    } else if req.method == "DELETE" {
+        return match st.delete {
+            Deletion::SaysNo => (200, json!({"success": false})),
+            Deletion::Refused => (
+                400,
+                json!({"error": {"message": "This video cannot be deleted", "type": "OAuthException", "code": 100}}),
+            ),
+            Deletion::Unsupported => not_found(),
+            Deletion::ServerError => (500, json!({})),
+            Deletion::LostAnswer => {
+                st.deleted.push(id);
+                (502, json!({}))
+            }
+            Deletion::Works => {
+                st.deleted.push(id);
+                (200, json!({"success": true}))
+            }
+        };
+    }
     match (req.method.as_str(), rest) {
         ("GET", r) if r == page => (200, fixture("graph/page.json")),
         ("GET", r) if r == format!("{page}/posts") => (200, fixture("graph/fb-posts.json")),
@@ -463,7 +522,23 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
                 (200, fixture("graph/fb-video-ready.json"))
             }
         }
-        ("GET", "/300000000000002") => (200, fixture("graph/fb-video.json")),
+        ("GET", "/300000000000002") => {
+            let mut v = match st.scheduled_in {
+                Some(secs) => {
+                    let mut v = fixture("graph/fb-video-scheduled.json");
+                    let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs);
+                    let at = at.strftime("%Y-%m-%dT%H:%M:%S+0000").to_string();
+                    v["scheduled_publish_time"] = at.clone().into();
+                    v["status"]["publishing_phase"]["publish_time"] = at.into();
+                    v
+                }
+                None => fixture("graph/fb-video.json"),
+            };
+            if let Some(from) = &st.video_from {
+                v["from"]["id"] = from.clone().into();
+            }
+            (200, v)
+        }
         ("GET", r) if r == format!("{page}_200000000000001/comments") => (
             200,
             with_replies(
