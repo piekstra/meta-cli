@@ -208,6 +208,26 @@ impl Store {
         Ok(n)
     }
 
+    /// How many entries the vault holds in all, whosever they are: the files
+    /// in it but its own `.key.*` ones. Reads no keychain item.
+    pub fn entries_left(&self) -> Result<usize, CliError> {
+        let dir = self.vault.dir();
+        let failed = |e: std::io::Error| CliError::Other(format!("reading {}: {e}", dir.display()));
+        let mut n = 0;
+        match std::fs::read_dir(dir) {
+            Ok(files) => {
+                for f in files {
+                    if !f.map_err(failed)?.file_name().to_string_lossy().starts_with('.') {
+                        n += 1;
+                    }
+                }
+                Ok(n)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(failed(e)),
+        }
+    }
+
     /// Remove every entry of every profile and the vault's key; how many
     /// entries there were.
     pub fn clear(&self) -> Result<usize, CliError> {
@@ -302,7 +322,7 @@ fn remedied(e: CliError) -> CliError {
             .because(Reason::CredentialUnreadable),
         Some(vault::REMEDY_CLEAR) => e.with_remedy(format!(
             "`{BIN} --profile <NAME> auth logout --forget` for each profile removes its sign-ins, app secrets \
-             and R2 token, and the vault's key with the last; then set the apps and sign in again"
+             and R2 token, and the vault's key once nothing is left; then set the apps and sign in again"
         )),
         _ => e,
     }

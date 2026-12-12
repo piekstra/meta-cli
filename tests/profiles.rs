@@ -391,6 +391,56 @@ fn forget_keeps_a_sign_in_from_before_profiles_nobody_adopted() {
 }
 
 #[test]
+fn adding_a_profile_says_an_older_sign_in_is_not_adopted() {
+    let env = Env::signed_in();
+    let add = |n: &str| {
+        let out = env.bare_cmd().args(["profiles", "add", n]).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(!add("one").contains("profiles adopt"));
+    as_before_profiles(&env);
+    // The vault's key out of reach: looking needs only the files.
+    let (key, aside) = (env.vault_key_dir(), env.dir.join("key-aside"));
+    std::fs::rename(&key, &aside).unwrap();
+    assert!(add("two").contains("`meta profiles adopt <NAME>`"));
+    std::fs::rename(&aside, &key).unwrap();
+    env.bare_cmd().args(["profiles", "adopt", "home"]).assert().success();
+    assert!(!add("three").contains("profiles adopt"));
+}
+
+#[test]
+fn the_copy_for_a_rollback_goes_with_the_account() {
+    for end in [
+        &["--profile", "home", "auth", "logout", "--forget"][..],
+        &["profiles", "remove", "home", "--force"],
+    ] {
+        let env = Env::signed_in();
+        as_before_profiles(&env);
+        env.bare_cmd().args(["profiles", "adopt", "home"]).assert().success();
+        env.bare_cmd()
+            .args(["--profile", "home", "config", "set", "page", "Example Studio"])
+            .assert()
+            .success();
+        let backup = env.config_path().with_file_name("config.json.pre-profiles");
+        assert!(backup.exists());
+        env.bare_cmd().args(end).assert().success();
+        assert!(!backup.exists(), "{end:?}");
+    }
+}
+
+#[test]
+fn a_config_meta_0_1_never_wrote_is_not_copied() {
+    let env = Env::signed_in();
+    env.cmd()
+        .args(["config", "set", "page", "Example Studio"])
+        .assert()
+        .success();
+    env.cmd().args(["auth", "logout", "--forget"]).assert().success();
+    assert!(!env.config_path().with_file_name("config.json.pre-profiles").exists());
+}
+
+#[test]
 fn the_first_move_of_the_old_settings_keeps_a_copy_for_a_rollback() {
     let env = Env::signed_in();
     as_before_profiles(&env);
@@ -409,6 +459,8 @@ fn the_first_move_of_the_old_settings_keeps_a_copy_for_a_rollback() {
         .assert()
         .success();
     assert_eq!(read(&backup), before);
+    let raw = std::fs::read_to_string(&backup).unwrap();
+    assert!(!raw.contains("\"profiles\""), "only the old account is in it: {raw}");
     // A later write leaves the copy as it was.
     env.bare_cmd()
         .args(["--profile", "home", "config", "set", "page", "Another Page"])

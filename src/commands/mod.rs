@@ -7,6 +7,7 @@ pub mod config;
 pub mod hosting;
 pub mod posts;
 pub mod profiles;
+pub mod record;
 pub mod setup;
 pub mod sources;
 
@@ -205,7 +206,7 @@ impl Ctx {
                 if self.adopted && !file.account().is_empty() {
                     // The first write that moves the pre-profiles settings:
                     // keep the file as it was, for a rollback to 0.1.
-                    crate::config::backup_pre_profiles(&self.store_cfg)?;
+                    crate::config::backup_pre_profiles(&self.store_cfg, file)?;
                     file.set_account(crate::config::Account::default());
                 }
                 file.profiles.set_settings(name, &now)?;
@@ -376,6 +377,17 @@ pub fn check_id(id: &str, what: &str) -> Result<(), CliError> {
     }
 }
 
+/// A run as `profile`, its config and the config's lock in `dir`.
+#[cfg(test)]
+pub(crate) fn test_ctx(dir: &std::path::Path, profile: &str) -> Ctx {
+    let mut c = Ctx::new(CommonArgs::default(), None, None);
+    c.store_cfg = ConfigStore::new(BIN)
+        .with_override(Some(dir.join("config.json")))
+        .with_lock_dir(dir);
+    c.profile = Some(ProfileName::parse(profile).unwrap());
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,15 +401,6 @@ mod tests {
         }
     }
 
-    fn ctx(dir: &std::path::Path, profile: &str) -> Ctx {
-        let mut c = Ctx::new(CommonArgs::default(), None, None);
-        c.store_cfg = ConfigStore::new(BIN)
-            .with_override(Some(dir.join("config.json")))
-            .with_lock_dir(dir);
-        c.profile = Some(ProfileName::parse(profile).unwrap());
-        c
-    }
-
     /// A change is made to the file as it is when it lands, and a profile
     /// removed, or adopted under the same name, meanwhile is not written to.
     #[test]
@@ -405,7 +408,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("meta-ctx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (work, home) = (ctx(&dir, "work"), ctx(&dir, "home"));
+        let (work, home) = (test_ctx(&dir, "work"), test_ctx(&dir, "home"));
         let add = |n: &str| {
             let n = ProfileName::parse(n).unwrap();
             work.store_cfg.update(|c: &mut Config| Ok(c.profiles.add(n))).unwrap();

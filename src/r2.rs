@@ -305,7 +305,7 @@ impl<'a, T: Transport> Bucket<'a, T> {
                 size(served(&resp))
             ))
             .because(NOT_SERVED)
-            .with_remedy("run `posts create` again")),
+            .with_remedy(format!("run `{CMD} posts create` again"))),
             _ => Err(self.refused(&resp, &format!("a signed link to {key}"))),
         }
     }
@@ -337,7 +337,7 @@ impl<'a, T: Transport> Bucket<'a, T> {
                 let bytes = std::fs::read(path).map_err(|e| CliError::Usage(format!("{}: {e}", path.display())))?;
                 if bytes.len() as u64 != fp.len || sigv4::sha256_hex(&bytes) != fp.sha256 {
                     return Err(CliError::Usage(format!(
-                        "{} changed after meta checked it; run `posts create` again",
+                        "{} changed after meta checked it; run `{CMD} posts create` again",
                         path.display()
                     )));
                 }
@@ -358,7 +358,7 @@ impl<'a, T: Transport> Bucket<'a, T> {
                     "R2 stored {key} with the MD5 {e}, and the file's is {}",
                     fp.md5
                 ))
-                .with_remedy("run `posts create` again: the upload is sent anew"));
+                .with_remedy(format!("run `{CMD} posts create` again: the upload is sent anew")));
             }
         }
         Ok(())

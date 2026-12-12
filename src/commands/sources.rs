@@ -220,6 +220,33 @@ mod tests {
         }
     }
 
+    /// A command still running when its profile is renamed or removed stores
+    /// nothing under the old name: the renewal finds the sign-in gone.
+    #[test]
+    fn a_renewal_never_brings_back_a_sign_in_that_is_gone() {
+        use pk_cli_auth::vault::{MemoryKeys, Vault};
+        let dir = std::env::temp_dir().join(format!("meta-renew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::with_vault(Vault::new(MemoryKeys::new(), dir.join("vault"))).for_profile(Some("work"));
+        let mut old = s(1, Some(now() + 3600));
+        assert!(due(&old, now()));
+        old.access_token = "synthetic-old".into();
+        store.set_threads(&old).unwrap();
+        let ctx = super::super::test_ctx(&dir, "work");
+        let signed = Signed {
+            transport: BlockingTransport::new().unwrap(),
+            store: store.clone(),
+            lock: RefreshLock::at(dir.join("token-refresh.lock")),
+            cfg: Config::default(),
+            hosts: ctx.hosts(&Config::default()),
+        };
+        store.vault().rename_profile("work", "job").unwrap();
+        assert_eq!(signed.renew_threads().unwrap_err().reason(), Some(Reason::NoCredential));
+        assert_eq!(store.vault().names().unwrap(), vec!["job/threads-session"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_renewal_refused_by_a_block_asks_for_no_sign_in() {
         let said = |body: &str| not_renewed(&HttpResponse::new(400, body));

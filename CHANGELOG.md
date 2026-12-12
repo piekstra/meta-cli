@@ -23,9 +23,8 @@
   `hosting_configured`: they are a profile's (`auth status`, `registration
   --profile <NAME>`, `hosting status`).
 - `auth logout --forget` removes the profile's sign-ins, app secrets and R2
-  token, and the vault's key only once nothing else is kept in the vault: no
-  profile's entries and no sign-in from before profiles, adopted or not
-  (`key_removed` in its JSON). The check and the clear run under the lock
+  token, and the vault's key only once no entry at all is left in the vault,
+  one that no profile points to included (`key_removed` in its JSON). The check and the clear run under the lock
   every sign-in and secret write takes.
 - Messages that name a command include the profile
   (`meta --profile work auth login`).
@@ -56,7 +55,8 @@ meta 0.1 reads the account settings (app ids, Page, Instagram and Threads
 ids, R2 bucket) at the top of `~/.config/meta/config.json`. Adopting changes
 none of that, but the adopted profile's first config write moves them under
 its name; just before that write meta copies the file once to
-`config.json.pre-profiles` (never replaced afterwards). The vault entries are
+`config.json.pre-profiles` (never replaced afterwards; `auth logout --forget`
+and `profiles remove` of that profile delete it, since it names the account). The vault entries are
 not moved at any point. To go back to 0.1:
 
 ```sh
@@ -75,7 +75,11 @@ keeps its entries under `<name>/…`, which 0.1 does not read.
   both land. A command that waits 10 s for the lock
   (`~/.config/meta/config.json.lock`) is exit 5, with nothing written. A
   profile removed or renamed while a command runs is not written to: the
-  command is exit 1 and stores no sign-in or secret for it.
+  command is exit 1 and stores no sign-in or secret for it. A sign-in, app
+  secret or R2 token that cannot be recorded in the config is taken back, so
+  it never sits beside another account's settings.
+- `profiles add` says so when the sign-in from before profiles is still there
+  and no profile adopted it.
 
 ## 0.1.0
 

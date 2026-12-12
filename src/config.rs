@@ -15,6 +15,8 @@
 //! profile that adopts that sign-in (`meta profiles adopt <NAME>`) reads
 //! them there until its first change moves them under its name.
 
+use std::path::PathBuf;
+
 use pk_cli_config::profile::Profiles;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::CliError;
@@ -282,25 +284,46 @@ impl Config {
 /// `config.json.pre-profiles`.
 pub const PRE_PROFILES_SUFFIX: &str = ".pre-profiles";
 
-/// Keep a copy of the config file as it is, once, before the first write
-/// that takes the pre-profiles account settings off its top level, so going
-/// back to meta 0.1 is a copy back (README: Rolling back). A copy already
-/// there is never replaced: it is the one from before profiles.
-pub fn backup_pre_profiles(store: &ConfigStore) -> Result<(), CliError> {
+/// Where that copy is.
+fn pre_profiles_path(store: &ConfigStore) -> Result<PathBuf, CliError> {
     let path = store.path()?;
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(());
-    };
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(PRE_PROFILES_SUFFIX);
-    let backup = path.with_file_name(name);
-    match pk_cli_core::private_file::write(&backup, &bytes, pk_cli_core::private_file::Replace::Never) {
+    Ok(path.with_file_name(name))
+}
+
+/// Keep a copy of the config, once, before the first write that takes the
+/// account settings meta 0.1 wrote off its top level, so going back to 0.1
+/// is a copy back (README: Rolling back). Only 0.1 writes them there, so
+/// call it only while `file` has some. The copy is as 0.1 reads it, without
+/// `profiles`: no other account's settings go into it. A copy already there
+/// is never replaced.
+pub fn backup_pre_profiles(store: &ConfigStore, file: &Config) -> Result<(), CliError> {
+    let backup = pre_profiles_path(store)?;
+    let old = Config {
+        profiles: Profiles::new(),
+        ..file.clone()
+    };
+    let text = serde_json::to_string_pretty(&old).map_err(|e| CliError::Other(format!("encoding the config: {e}")))?;
+    match pk_cli_core::private_file::write(&backup, text.as_bytes(), pk_cli_core::private_file::Replace::Never) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(CliError::Other(format!(
             "keeping a copy of the config at {} before moving its settings: {e}",
             backup.display()
         ))),
+    }
+}
+
+/// Remove that copy, which names the adopted account, when the account goes.
+/// None there is no error.
+pub fn remove_pre_profiles(store: &ConfigStore) -> Result<(), CliError> {
+    let backup = pre_profiles_path(store)?;
+    match std::fs::remove_file(&backup) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(CliError::Other(format!("removing {}: {e}", backup.display())))
+        }
+        _ => Ok(()),
     }
 }
 

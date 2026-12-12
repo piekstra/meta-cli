@@ -15,6 +15,7 @@ piekstra-cli/1 and emits the `social/v1` profile's DTOs (docs/contract.md).
 | `src/cli.rs` | The command tree |
 | `src/commands/mod.rs` | Dispatch, which commands need `--profile` (`needs_profile`), `Ctx` (the profile's view of the config and its vault entries), the hosts (Meta's, or the test root's) |
 | `src/commands/profiles.rs` | `profiles *` (cli-common's `ProfilesCommand`): the `ProfileHost`, a profile's vault entries moved and removed, the pre-profiles sign-in found for `adopt` |
+| `src/commands/record.rs` | A secret stored and what the config records of it, together or not at all |
 | `src/commands/auth.rs` | `auth *`: both sign-ins, status, logout, the apps' ids and secrets, the vault key |
 | `src/commands/sources.rs` | `Signed`: the stored sign-ins as API clients, the Threads token's renewal under the lock |
 | `src/commands/posts.rs` | `posts list\|get\|create\|publish\|reschedule\|delete`: the plan and its checks, each platform's publishing flow, the read-back, a Facebook post's new time and its deletion |
@@ -52,7 +53,8 @@ Every config write goes through `Ctx::update_config` (or, for `profiles`, the
 host's `update_in`), which is `ConfigStore::update`: locked, on the file as it
 is now. Do network, vault and prompt work before it, and re-check in the
 closure what that work relied on. Before a secret is stored at the end of
-such work, `Ctx::check_profile` confirms the profile is still there. The lock
+such work, `Ctx::check_profile` confirms the profile is still there; store it with
+`record::store_and_record`, which takes it back when the config write fails. The lock
 is under `HOME`, so a test sets `HOME` as well as `XDG_CONFIG_HOME`.
 
 ## Rules from the owner

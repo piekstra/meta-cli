@@ -483,10 +483,10 @@ fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
         }
     }
     only("--publish-at", a.publish_at.is_some(), Platform::Facebook).map_err(|e| {
-        e.with_remedy(
-            "Instagram and Threads have no scheduling: run `posts create` at the time, or --hold now and \
-             `posts publish` at the time (within 24 hours)",
-        )
+        e.with_remedy(format!(
+            "Instagram and Threads have no scheduling: run `{CMD} posts create` at the time, or --hold now and \
+             `{CMD} posts publish` at the time (within 24 hours)"
+        ))
     })?;
     if a.hold && platform == Platform::Facebook {
         return Err(CliError::Usage(
@@ -1165,7 +1165,7 @@ fn wait_ready(
             }
             "EXPIRED" => {
                 return Err(CliError::Upstream(format!(
-                    "the {} container {container} expired (24 hours); run `posts create` again",
+                    "the {} container {container} expired (24 hours); run `{CMD} posts create` again",
                     p.title()
                 ))
                 .because(REFUSED))
@@ -1280,9 +1280,9 @@ fn already_published(p: Platform, container: &str) -> CliError {
 fn publish(ctx: &Ctx, a: &PublishArgs) -> Result<(), CliError> {
     let platform = ctx.need_platform("posts publish")?;
     if platform == Platform::Facebook {
-        return Err(CliError::Usage(
-            "Facebook has no containers to publish; `posts create --publish-at` schedules a Facebook post".into(),
-        ));
+        return Err(CliError::Usage(format!(
+            "Facebook has no containers to publish; `{CMD} posts create --publish-at` schedules a Facebook post"
+        )));
     }
     check_id(&a.container, "container")?;
     if !(1..=60).contains(&a.wait) {

@@ -5,6 +5,7 @@
 | What | Where |
 |---|---|
 | The Meta app id, the Threads app id, the Page chosen, the Graph API version, the redirect page and the listener's port; the Page's, Instagram account's and Threads profile's ids and names | `~/.config/meta/config.json` (owner-only) |
+| A copy of the same settings as meta 0.1 left them (the app ids, the Page's, Instagram account's and Threads profile's ids and names, the R2 account id and bucket; no secret), for a rollback | `~/.config/meta/config.json.pre-profiles` (owner-only), from the adopted profile's first change until `auth logout --forget` or `profiles remove` of that profile |
 | The Meta app's secret | the vault entry `app-secret` |
 | The Threads app's secret | the vault entry `threads-app-secret` |
 | The Facebook sign-in: the long-lived user token, the Page's token, the Instagram account | the vault entry `facebook-session` |
@@ -60,8 +61,8 @@ user token lasts about 60 days; `meta --profile <NAME> auth login` again renews 
 
 `meta --profile <NAME> auth logout` removes both sign-ins (`--only facebook|threads` for
 one); `--forget` also removes the profile's app secrets and R2 token, and the
-vault's key once nothing else is kept in it (no profile's entries and no
-sign-in from before profiles). A
+vault's key once no entry at all is left in it, and for the profile that
+adopted the sign-in from before profiles, `config.json.pre-profiles`. A
 sign-in can also be removed at Meta: Facebook Settings > Business
 integrations, and Threads Settings > Account > Website permissions.
 

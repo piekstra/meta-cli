@@ -108,8 +108,8 @@ pub enum AuthCmd {
     /// Keychain only with --check.
     Status(StatusArgs),
     /// Remove the profile's stored sign-ins; --forget also removes its app
-    /// secrets and R2 token, and the vault's key once no profile keeps
-    /// anything in it.
+    /// secrets and R2 token, and the vault's key once nothing is
+    /// left in it.
     Logout(LogoutArgs),
     /// Store the app: its id in the config, and its secret, read from
     /// standard input, in the Keychain vault. --threads for the Threads app
@@ -151,7 +151,7 @@ pub struct LogoutArgs {
     #[arg(long, value_enum, value_name = "SERVICE")]
     pub only: Option<Service>,
     /// Also remove the profile's app secrets and R2 token, and the vault's
-    /// key once no profile keeps anything in it.
+    /// key once nothing is left in it.
     #[arg(long, conflicts_with = "only")]
     pub forget: bool,
 }
@@ -257,8 +257,8 @@ pub struct CreateArgs {
     /// Publish at this time (RFC 3339, e.g. 2027-01-05T18:00:00-05:00):
     /// Facebook only, which schedules natively, a Reel 10 minutes to 29 days
     /// ahead and a Page video up to 6 months. Instagram and Threads have no
-    /// scheduling: run `posts create` at the time, or --hold and `posts
-    /// publish` within 24 hours.
+    /// scheduling: run `meta --profile <NAME> posts create` at the time, or --hold and
+    /// `meta --profile <NAME> posts publish` within 24 hours.
     #[arg(long, value_name = "TIME", visible_alias = "schedule")]
     pub publish_at: Option<String>,
     /// Facebook: a Reel or a regular Page video. Default: a Reel when the
@@ -279,7 +279,7 @@ pub struct CreateArgs {
     #[arg(long, value_name = "TAG")]
     pub topic_tag: Option<String>,
     /// Instagram, Threads: upload and process the video, then stop before
-    /// publishing; `posts publish <CONTAINER>` finishes it (within 24 hours).
+    /// publishing; `meta --profile <NAME> posts publish <CONTAINER>` finishes it (within 24 hours).
     #[arg(long, conflicts_with = "publish_at")]
     pub hold: bool,
     /// How long to wait for Meta to process the video, in minutes.

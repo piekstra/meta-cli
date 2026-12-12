@@ -24,6 +24,7 @@ use pk_cli_http::BlockingTransport;
 use pk_cli_secrets::Secret;
 use serde_json::{json, Map, Value};
 
+use super::record::store_and_record;
 use super::setup::strip_nulls;
 use super::sources::Signed;
 use super::{Ctx, Hosts};
@@ -59,6 +60,18 @@ struct Run<'a> {
     lock: RefreshLock,
     hosts: Hosts,
     cfg: Config,
+}
+
+impl Run<'_> {
+    /// Store a sign-in and record its accounts, or neither.
+    fn keep(
+        &self,
+        name: &str,
+        put: impl FnOnce() -> Result<(), CliError>,
+        record: impl FnOnce(&mut Config) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        store_and_record(self.ctx, &self.store, &self.lock, name, true, put, record)
+    }
 }
 
 fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
@@ -294,11 +307,9 @@ impl Run<'_> {
             scopes: granted.clone(),
             obtained_at: t,
         };
-        self.lock.store_signin(|| {
-            self.ctx.check_profile()?;
-            self.store.set_facebook(&session)
-        })?;
-        self.ctx.update_config(|cfg| {
+        let put = || self.store.set_facebook(&session);
+        self.keep(store::FACEBOOK, put, |cfg| {
+            same_app(&self.cfg.app_id, &cfg.app_id)?;
             cfg.page_id = Some(page_id.clone());
             cfg.page_name = Some(page_name.clone());
             cfg.ig_user_id = ig_id.clone();
@@ -395,11 +406,9 @@ impl Run<'_> {
             scopes: Vec::new(),
             obtained_at: t,
         };
-        self.lock.store_signin(|| {
-            self.ctx.check_profile()?;
-            self.store.set_threads(&session)
-        })?;
-        self.ctx.update_config(|cfg| {
+        let put = || self.store.set_threads(&session);
+        self.keep(store::THREADS, put, |cfg| {
+            same_app(&self.cfg.threads_app_id, &cfg.threads_app_id)?;
             cfg.threads_user_id = Some(user_id.clone());
             cfg.threads_username = username.clone();
             Ok(())
@@ -410,6 +419,17 @@ impl Run<'_> {
             "expires_at": session.expires_at.map(time::from_unix),
         })))
     }
+}
+
+/// Refuse to record a sign-in made through an app the profile no longer uses.
+fn same_app(used: &Option<String>, now: &Option<String>) -> Result<(), CliError> {
+    if used == now {
+        return Ok(());
+    }
+    Err(
+        CliError::Other("the profile's app id was changed by another command during the sign-in".into())
+            .with_remedy(format!("`{CMD} auth login` again, through the new app")),
+    )
 }
 
 /// The Page to act on: the one `wanted` names (id, or name in any case),
@@ -642,36 +662,12 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
     let facebook_deleted = fb && lock.forget(|| store.delete(store::FACEBOOK))?;
     let threads_deleted = th && lock.forget(|| store.delete(store::THREADS))?;
     let cleared = if a.forget { lock.forget(|| store.forget())? } else { 0 };
-    // Only while the sign-in is still gone: one stored again since (another
-    // `auth login`) keeps the accounts it wrote. Looking reads no key.
-    ctx.update_config(|cfg| {
-        if fb && !store.has(store::FACEBOOK)? {
-            cfg.page_id = None;
-            cfg.page_name = None;
-            cfg.ig_user_id = None;
-            cfg.ig_username = None;
-        }
-        if th && !store.has(store::THREADS)? {
-            cfg.threads_user_id = None;
-            cfg.threads_username = None;
-        }
-        Ok(())
-    })?;
-    // The vault's key serves every profile: it goes, with any file that no
-    // longer decrypts, once no profile (and no sign-in from before profiles,
-    // adopted or not) keeps anything in the vault. The check and the clear
-    // run in one hold of the lock every sign-in and secret write takes, with
-    // the config read inside it, so one stored meanwhile is never cleared.
-    // `hold`, not `forget`, which deletes without the lock when another
-    // process has it: this reaches past the profile.
-    let key_removed = a.forget
-        && lock.hold(|| {
-            if super::profiles::anything_kept(&ctx.config_file()?, store.vault())? {
-                return Ok(false);
-            }
-            store.clear()?;
-            Ok(true)
-        })?;
+    forget_accounts(ctx, &store, fb, th)?;
+    if a.forget && ctx.adopted {
+        // The copy for a rollback names the same accounts.
+        config::remove_pre_profiles(&ctx.store_cfg)?;
+    }
+    let key_removed = a.forget && clear_if_last(ctx, &store, &lock)?;
     output::emit(
         ctx.json(),
         "auth-logout",
@@ -699,12 +695,56 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
             if a.forget {
                 println!("The profile's app secrets and R2 token are removed too.");
                 if key_removed {
-                    println!("No profile keeps anything in the vault now, so its key is removed as well.");
+                    println!("Nothing is left in the vault now, so its key is removed as well.");
                 }
             }
         },
     );
     Ok(())
+}
+
+/// Forget the accounts of the sign-ins a logout removed, each only while its
+/// sign-in is still gone: one stored again since (another `auth login`)
+/// keeps the accounts it recorded. Looking reads no key.
+fn forget_accounts(ctx: &Ctx, store: &Store, fb: bool, th: bool) -> Result<(), CliError> {
+    ctx.update_config(|cfg| {
+        if fb && !store.has(store::FACEBOOK)? {
+            cfg.page_id = None;
+            cfg.page_name = None;
+            cfg.ig_user_id = None;
+            cfg.ig_username = None;
+        }
+        if th && !store.has(store::THREADS)? {
+            cfg.threads_user_id = None;
+            cfg.threads_username = None;
+        }
+        Ok(())
+    })
+}
+
+/// Remove the vault's key once no entry at all is left in the vault; whether
+/// it did. Any file there counts, whoever's it is: a profile's, a sign-in's
+/// from before profiles, one that a rename moved and never recorded, or one
+/// that no longer decrypts. The count and the clear run in one hold of the
+/// lock every sign-in and secret write takes, so one stored meanwhile is
+/// never cleared. `hold`, not `forget`, which deletes without the lock when
+/// another process has it: this reaches past the profile.
+fn clear_if_last(ctx: &Ctx, store: &Store, lock: &RefreshLock) -> Result<bool, CliError> {
+    let left = lock.hold(|| {
+        let left = store.entries_left()?;
+        if left == 0 {
+            store.clear()?;
+        }
+        Ok(left)
+    })?;
+    if left > 0 && !super::profiles::anything_kept(&ctx.config_file()?, store.vault())? {
+        ctx.note(format!(
+            "note: the vault keeps its key, as {left} file(s) that no profile uses are still in {}; \
+             with nothing there you need, remove them and run this again",
+            store.vault().dir().display()
+        ));
+    }
+    Ok(left == 0)
 }
 
 fn set_app(ctx: &Ctx, a: &SetAppArgs) -> Result<(), CliError> {
@@ -716,26 +756,25 @@ fn set_app(ctx: &Ctx, a: &SetAppArgs) -> Result<(), CliError> {
         config::check_app_id(id.trim())?;
     }
     let secret = if a.stdin { Some(read_secret()?) } else { None };
-    if let Some(sec) = &secret {
-        let name = if a.threads {
-            store::THREADS_APP_SECRET
-        } else {
-            store::APP_SECRET
-        };
-        // Under the lock, so `auth logout --forget` of another profile never
-        // clears the vault between its check and this write.
-        let store = ctx.store()?;
-        ctx.lock()?.hold(|| {
-            ctx.check_profile()?;
-            store.set_secret(name, sec)
-        })?;
-    }
-    let cfg = ctx.update_config(|cfg| {
+    let record = |cfg: &mut Config| {
         if let Some(id) = &a.app_id {
             cfg.set(if a.threads { "threads_app_id" } else { "app_id" }, id)?;
         }
         Ok(cfg.clone())
-    })?;
+    };
+    let cfg = match &secret {
+        Some(sec) => {
+            let name = if a.threads {
+                store::THREADS_APP_SECRET
+            } else {
+                store::APP_SECRET
+            };
+            let store = ctx.store()?;
+            let put = || store.set_secret(name, sec);
+            store_and_record(ctx, &store, &ctx.lock()?, name, false, put, record)?
+        }
+        None => ctx.update_config(record)?,
+    };
     let id = if a.threads { &cfg.threads_app_id } else { &cfg.app_id };
     output::emit(
         ctx.json(),
@@ -782,6 +821,89 @@ fn read_secret() -> Result<Secret, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_ctx;
+    use pk_cli_auth::vault::{MemoryKeys, Vault};
+    use pk_cli_config::profile::ProfileName;
+
+    /// A config with profiles `work` and `home` in a directory of the
+    /// test's own, a run as `work`, and its store.
+    fn two_profiles(name: &str) -> (std::path::PathBuf, Ctx, Store) {
+        let dir = std::env::temp_dir().join(format!("meta-auth-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = test_ctx(&dir, "work");
+        ctx.store_cfg
+            .update(|c: &mut Config| {
+                c.profiles.add(ProfileName::parse("work")?);
+                Ok(c.profiles.add(ProfileName::parse("home")?))
+            })
+            .unwrap();
+        let store = Store::with_vault(Vault::new(MemoryKeys::new(), dir.join("vault"))).for_profile(Some("work"));
+        (dir, ctx, store)
+    }
+
+    /// Another `auth login` stores a sign-in between a logout's delete and
+    /// its config write: the accounts it recorded stay.
+    #[test]
+    fn a_logout_keeps_the_accounts_of_a_sign_in_stored_since() {
+        let (dir, ctx, store) = two_profiles("since");
+        ctx.update_config(|c| {
+            c.page_id = Some("100000000000001".into());
+            c.threads_user_id = Some("100000000000002".into());
+            Ok(())
+        })
+        .unwrap();
+        store.set_secret(store::FACEBOOK, &Secret::new("synthetic")).unwrap();
+        forget_accounts(&ctx, &store, true, true).unwrap();
+        let cfg = ctx.config().unwrap();
+        assert_eq!(cfg.page_id.as_deref(), Some("100000000000001"));
+        assert_eq!(cfg.threads_user_id, None, "its sign-in is gone");
+        store.delete(store::FACEBOOK).unwrap();
+        forget_accounts(&ctx, &store, true, true).unwrap();
+        assert_eq!(ctx.config().unwrap().page_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another profile's secret stored by whoever holds the lock when the
+    /// clear asks for it: seen, and kept.
+    #[test]
+    fn a_logout_never_clears_what_another_profile_stores_meanwhile() {
+        let (dir, ctx, store) = two_profiles("clear");
+        let lock = RefreshLock::at(dir.join("token-refresh.lock"));
+        let home = store.clone().for_profile(Some("home"));
+        let (held, holding) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                lock.hold(|| {
+                    held.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(300));
+                    home.set_secret(store::APP_SECRET, &Secret::new("synthetic"))
+                })
+                .unwrap();
+            });
+            holding.recv().unwrap();
+            assert!(!clear_if_last(&ctx, &store, &lock).unwrap());
+        });
+        assert!(home.has(store::APP_SECRET).unwrap());
+        home.delete(store::APP_SECRET).unwrap();
+
+        // An entry nobody points to: a rename moved it and did not commit.
+        let orphan = store.clone().for_profile(Some("job"));
+        orphan.set_secret(store::THREADS, &Secret::new("synthetic")).unwrap();
+        assert!(!clear_if_last(&ctx, &store, &lock).unwrap());
+        assert!(orphan.has(store::THREADS).unwrap());
+        orphan.delete(store::THREADS).unwrap();
+        assert!(clear_if_last(&ctx, &store, &lock).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sign_in_through_an_app_since_replaced_is_refused() {
+        let id = |s: &str| Some(s.to_string());
+        assert!(same_app(&id("1"), &id("1")).is_ok());
+        assert!(same_app(&id("1"), &id("2")).is_err());
+        assert!(same_app(&id("1"), &None).is_err());
+    }
 
     fn pages() -> Vec<Value> {
         vec![

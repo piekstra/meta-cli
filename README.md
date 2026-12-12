@@ -71,7 +71,8 @@ meta 0.1 reads the account settings (app ids, Page, Instagram and Threads
 ids, R2 bucket) at the top of `~/.config/meta/config.json`. Adopting changes
 none of that, but the adopted profile's first config write moves them under
 its name; just before that write meta copies the file once to
-`config.json.pre-profiles` (never replaced afterwards). The vault entries are
+`config.json.pre-profiles` (never replaced afterwards; `auth logout --forget`
+and `profiles remove` of that profile delete it, since it names the account). The vault entries are
 not moved at any point. To go back to 0.1:
 
 ```sh
@@ -312,7 +313,7 @@ TikTok and YouTube CLIs: `post-list/v1`, `post/v1`, `post-create/v1`,
 | 2 | bad input: a flag, an id, a video or caption a platform would refuse |
 | 3 | sign-in missing, expired or lacking a permission; the R2 token missing or refused; API access blocked by Meta |
 | 4 | no such post or comment |
-| 5 | Meta or R2 refused or failed: a rate limit, a video it could not process, an address that does not serve the video |
+| 5 | Meta or R2 refused or failed: a rate limit, a video it could not process, an address that does not serve the video; or another meta command kept the config's lock for 10 s or the sign-in lock for 75 s (nothing written: run it again) |
 | 6 | a write needs `--force` (no terminal to ask on) |
 
 Meta sometimes blocks API access until the account's owner confirms

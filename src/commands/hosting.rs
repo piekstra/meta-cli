@@ -89,18 +89,17 @@ fn set_r2(ctx: &Ctx, a: &SetR2Args) -> Result<(), CliError> {
         }
     };
     let store = ctx.store()?;
-    if let Some(c) = &creds {
-        // Under the lock, so `auth logout --forget` of another profile never
-        // clears the vault between its check and this write.
-        ctx.lock()?.hold(|| {
-            ctx.check_profile()?;
-            store.set_r2(c)
-        })?;
-    }
-    let cfg = ctx.update_config(|cfg| {
+    let record = |cfg: &mut config::Config| {
         cfg.r2 = Some(merged(a, cfg.r2.as_ref())?);
         Ok(cfg.clone())
-    })?;
+    };
+    let cfg = match &creds {
+        Some(c) => {
+            let put = || store.set_r2(c);
+            super::record::store_and_record(ctx, &store, &ctx.lock()?, store::R2, false, put, record)?
+        }
+        None => ctx.update_config(record)?,
+    };
     let stored = store.has(store::R2)?;
     let v = settings_json(&cfg, stored);
     let mut v = strip_nulls(v);
