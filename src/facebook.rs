@@ -16,6 +16,10 @@ reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0)";
 pub const VIDEO_FIELDS: &str = "id,description,created_time,permalink_url,published,scheduled_publish_time,\
 likes.summary(total_count).limit(0),comments.summary(total_count).limit(0)";
 
+/// What `posts delete` reads of a video besides: whose it is, and its
+/// publishing phase.
+pub const VIDEO_DELETE_FIELDS: &str = "from{id},status";
+
 /// The comment fields `comments list` reads, a reply's included.
 pub const COMMENT_FIELDS: &str = "id,message,created_time,from{id,name},like_count,is_hidden,permalink_url,\
 comments{id,message,created_time,from{id,name},like_count,is_hidden,permalink_url}";
@@ -32,7 +36,7 @@ pub fn post(m: &Value) -> Option<Post> {
         _ => "text",
     };
     let unpublished = m["is_published"].as_bool() == Some(false);
-    let scheduled_at = m["scheduled_publish_time"].as_u64().map(crate::time::from_unix);
+    let scheduled_at = crate::time::either(&m["scheduled_publish_time"]).map(|t| t.to_string());
     Some(Post {
         url: s(m, "permalink_url"),
         published_at: if unpublished {
@@ -67,7 +71,7 @@ pub fn video_post(m: &Value) -> Option<Post> {
     });
     let reel = url.as_deref().is_some_and(|u| u.contains("/reel"));
     let unpublished = m["published"].as_bool() == Some(false);
-    let scheduled_at = m["scheduled_publish_time"].as_u64().map(crate::time::from_unix);
+    let scheduled_at = crate::time::either(&m["scheduled_publish_time"]).map(|t| t.to_string());
     Some(Post {
         url,
         published_at: if unpublished {
@@ -86,6 +90,44 @@ pub fn video_post(m: &Value) -> Option<Post> {
         },
         ..Post::new(Platform::Facebook.name(), id)
     })
+}
+
+/// Where a post or a video stands, as `posts delete` decides by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Scheduled,
+    Draft,
+    /// Out, going out (its time has come), or not said: anything that is not
+    /// plainly still unpublished.
+    Published,
+}
+
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Scheduled => "scheduled",
+            Stage::Draft => "draft",
+            Stage::Published => "published",
+        }
+    }
+}
+
+/// A post's (`is_published`) or a video's (`published`) stage at `now`, in
+/// Unix seconds.
+pub fn stage(m: &Value, now: i64) -> Stage {
+    let flag = m["published"].as_bool().or(m["is_published"].as_bool());
+    let phase = m["status"]["publishing_phase"]["publish_status"].as_str();
+    if flag != Some(false) || phase == Some("published") {
+        return Stage::Published;
+    }
+    let at = &m["scheduled_publish_time"];
+    match crate::time::either(at) {
+        Some(t) if t.as_second() > now => Stage::Scheduled,
+        Some(_) => Stage::Published,
+        // Scheduled, for a time that does not read.
+        None if !at.is_null() || phase == Some("scheduled") => Stage::Published,
+        None => Stage::Draft,
+    }
 }
 
 /// The video behind a post, whose insights hold its views.
@@ -141,4 +183,50 @@ fn one(c: &Value, post_id: &str, page_id: &str) -> Option<Comment> {
 
 fn s(v: &Value, k: &str) -> Option<String> {
     v[k].as_str().filter(|t| !t.is_empty()).map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_post_plainly_unpublished_is_not_published() {
+        const NOW: i64 = 1_800_000_000;
+        let phase = |p: &str| json!({"publishing_phase": {"publish_status": p}});
+        for (m, want) in [
+            (
+                json!({"published": false, "scheduled_publish_time": "2027-01-15T08:00:01+0000", "status": phase("scheduled")}),
+                Stage::Scheduled,
+            ),
+            (
+                json!({"is_published": false, "scheduled_publish_time": NOW + 1}),
+                Stage::Scheduled,
+            ),
+            (json!({"published": false, "status": phase("draft")}), Stage::Draft),
+            (json!({"is_published": false}), Stage::Draft),
+            // Its time has come: Facebook is publishing it.
+            (
+                json!({"published": false, "scheduled_publish_time": NOW}),
+                Stage::Published,
+            ),
+            (
+                json!({"published": false, "scheduled_publish_time": NOW + 60, "status": phase("published")}),
+                Stage::Published,
+            ),
+            (
+                json!({"published": false, "scheduled_publish_time": "soon"}),
+                Stage::Published,
+            ),
+            (
+                json!({"published": false, "status": phase("scheduled")}),
+                Stage::Published,
+            ),
+            (json!({"published": true}), Stage::Published),
+            (json!({"is_published": true}), Stage::Published),
+            (json!({"id": "1"}), Stage::Published),
+        ] {
+            assert_eq!(stage(&m, NOW), want, "{m}");
+        }
+    }
 }

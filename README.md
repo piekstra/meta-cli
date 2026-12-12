@@ -200,6 +200,12 @@ So a calendar of posts runs `meta posts create` from our own scheduler at each
 Instagram and Threads time, and hands Facebook its time with `--publish-at`
 (alias `--schedule`), an RFC 3339 time with its offset.
 
+`meta posts delete <ID> -p facebook` (alias `cancel`) takes back a scheduled
+Facebook post, by the id `posts create` printed. It reads the post first,
+refuses one that is already published unless `--published` is given, asks
+unless `--force`, and reads the post again to confirm it is gone. `--dry-run`
+only reads. Instagram and Threads posts are deleted in their apps.
+
 A caption with a referral or affiliate link (`?ref=`, `?tag=`, `aff…`) must
 say so ("referral link", "affiliate link", "#ad", "commission"), or `posts
 create` refuses it.

@@ -4,6 +4,10 @@
   "created_time": "2027-01-05T18:00:00+0000",
   "permalink_url": "/reel/300000000000002/",
   "published": true,
+  "from": {
+    "id": "100000000000001",
+    "name": "Example Studio"
+  },
   "likes": {
     "data": [],
     "summary": {

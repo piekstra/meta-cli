@@ -109,6 +109,25 @@ through the R2 bucket (`hosting set-r2`):
 | `draft` | `--hold`: processed and waiting; `posts publish <container_id>` within 24 hours |
 | `dry_run` | checked and not sent: the extras `would`, and the video's `width`, `height` and `seconds` |
 
+## Deleting a post
+
+`post-delete/v1` is `{schema, platform, id, status, dry_run, was}` with
+`url`, `scheduled_at`, `published_at`, `caption`, `would`, `verified`,
+`warning` and `warning_reason` when they have a value. It is meta's own
+document, not one of the profile's. Facebook only.
+
+| Field | |
+|---|---|
+| `status` | `deleted`, or `dry_run`: the post was read and not deleted, and `would` says what would be |
+| `was` | `scheduled`, `draft` or `published` when it was read |
+| `verified` | `true`: Facebook no longer has the post. `false`: Facebook said it deleted it and the read after that failed, as `warning` and `warning_reason` say |
+
+A published post without `--published` is exit 2, reason
+`already_published`, and so is a scheduled one whose time has come. A post
+Facebook does not have is exit 4. Exit 5 means the post may still be there:
+Facebook refused, or said it deleted the post and still shows it. `--force`
+answers the question and does not stand in for `--published`.
+
 ## Accounts
 
 `account-list/v1` is `{schema, items: [Account], warnings?}`.

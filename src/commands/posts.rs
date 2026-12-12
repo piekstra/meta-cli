@@ -1,4 +1,4 @@
-//! `meta posts list|get|create|publish`.
+//! `meta posts list|get|create|publish|delete`.
 //!
 //! Instagram Reels and Threads videos go through a container: create it,
 //! let Meta fetch or receive the video and process it, then publish it.
@@ -18,23 +18,29 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pk_cli_core::transport::require_secure_url;
-use pk_cli_core::{confirm, output, CliError, Paged};
+use pk_cli_core::{confirm, output, CliError, Paged, Reason};
 use pk_cli_http::BlockingTransport;
 use serde_json::{json, Map, Value};
 
 use super::setup::strip_nulls;
 use super::sources::Signed;
 use super::{check_id, to_json, Ctx};
-use crate::cli::{CreateArgs, FacebookKind, GetArgs, ListArgs, PostsCmd, PublishArgs};
+use crate::cli::{CreateArgs, DeleteArgs, FacebookKind, GetArgs, ListArgs, PostsCmd, PublishArgs};
 use crate::config::R2Settings;
 use crate::dto::{one_line, Post, PostCreate};
 use crate::graph::{self, Api, Which, REFUSED};
 use crate::mp4::{self, VideoInfo};
 use crate::platform::Platform;
-use crate::{facebook, instagram, r2, sigv4, store, threads, time, upload, BIN};
+use crate::{facebook, instagram, now, r2, sigv4, store, threads, time, upload, BIN};
 
 /// Between two reads of a container's or a video's processing state.
 const POLL: Duration = Duration::from_secs(10);
+
+/// How many times a deleted post is read before it counts as still there.
+const GONE_READS: u32 = 3;
+
+/// `posts delete` found the post published and had no --published.
+const PUBLISHED: Reason = Reason::Provider("already_published");
 
 /// A test's poll interval in milliseconds; honored only when hermetic.
 pub const TEST_POLL_ENV: &str = "META_TEST_POLL_MS";
@@ -77,6 +83,7 @@ pub fn run(ctx: &Ctx, cmd: &PostsCmd) -> Result<(), CliError> {
         PostsCmd::Get(a) => get(ctx, a),
         PostsCmd::Create(a) => create(ctx, a),
         PostsCmd::Publish(a) => publish(ctx, a),
+        PostsCmd::Delete(a) => delete(ctx, a),
     }
 }
 
@@ -1315,6 +1322,160 @@ fn publish(ctx: &Ctx, a: &PublishArgs) -> Result<(), CliError> {
     }
     read_back(&signed, platform, &mut v);
     emit_created(ctx, Value::Object(v))
+}
+
+// ---------------------------------------------------------------- delete
+
+fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
+    let platform = ctx.need_platform("posts delete")?;
+    if platform != Platform::Facebook {
+        return Err(CliError::Usage(format!(
+            "meta deletes Facebook posts only; delete one on {} in its app",
+            platform.title()
+        )));
+    }
+    check_id(&a.id, "post")?;
+    let signed = Signed::open(ctx)?;
+    let (api, s) = signed.graph_page_api()?;
+    let path = format!("/{}", a.id);
+    let m = ours(&api, &s.page_id, &a.id)?;
+    let video = !a.id.contains('_');
+    let post = if video {
+        facebook::video_post(&m)
+    } else {
+        facebook::post(&m)
+    }
+    .ok_or_else(|| CliError::Upstream(format!("Facebook answered the read of {} with no post in it", a.id)))?;
+    let stage = allowed(&m, a)?;
+
+    let mut v = Map::new();
+    v.insert("platform".into(), platform.name().into());
+    v.insert("id".into(), a.id.clone().into());
+    v.insert("status".into(), if a.dry_run { "dry_run" } else { "deleted" }.into());
+    v.insert("dry_run".into(), a.dry_run.into());
+    v.insert("was".into(), stage.name().into());
+    let when = match stage {
+        facebook::Stage::Scheduled => post.scheduled_at.as_deref().map(|t| format!(" for {t}")),
+        _ => None,
+    };
+    let prompt = format!(
+        "delete the {} Facebook post {}{}: \"{}\"",
+        stage.name(),
+        a.id,
+        when.unwrap_or_default(),
+        one_line(post.caption.as_deref().unwrap_or(""), 60)
+    );
+    for (k, x) in [
+        ("url", post.url),
+        ("scheduled_at", post.scheduled_at),
+        ("published_at", post.published_at),
+        ("caption", post.caption),
+    ] {
+        if let Some(x) = x {
+            v.insert(k.into(), x.into());
+        }
+    }
+    if a.dry_run {
+        v.insert("would".into(), prompt.into());
+        return emit_deleted(ctx, Value::Object(v));
+    }
+    confirm::gate(&ctx.common, a.force, &prompt)?;
+    // Its time may have come while the question waited for its answer.
+    allowed(&m, a)?;
+
+    let refused = match api.delete(&path) {
+        Ok(r) if r["success"] == false => {
+            Some(CliError::Upstream(format!("Facebook did not delete {}", a.id)).because(REFUSED))
+        }
+        Ok(_) => None,
+        Err(e) if e.is_auth() => return Err(e),
+        Err(e) => Some(e),
+    };
+    match (gone(&api, &path, refused.is_none()), refused) {
+        (Ok(true), _) => {
+            v.insert("verified".into(), true.into());
+        }
+        // Meta's refusal, and the post is there or did not read.
+        (_, Some(e)) => return Err(e),
+        (Ok(false), None) => {
+            return Err(
+                CliError::Upstream(format!("Facebook said it deleted {}, and still shows it", a.id)).with_remedy(
+                    format!(
+                "`{BIN} posts get {} --platform facebook` is exit 4 once it is gone; otherwise delete it on Facebook",
+                a.id
+            ),
+                ),
+            )
+        }
+        (Err(e), None) => {
+            v.insert("verified".into(), false.into());
+            warn_unread(&mut v, "Facebook said it deleted it, but reading it back failed", &e);
+        }
+    }
+    emit_deleted(ctx, Value::Object(v))
+}
+
+/// The post as Facebook has it, when it is the Page's own. A Page post's id
+/// starts with the Page's, which a comment's does not; a video names its
+/// Page in `from`.
+fn ours(api: &Api<'_, BlockingTransport>, page: &str, id: &str) -> Result<Value, CliError> {
+    let not_ours = || CliError::Usage(format!("{id} is not a post of the signed-in Page"));
+    let video = !id.contains('_');
+    let fields = if video {
+        format!("{},{}", facebook::VIDEO_FIELDS, facebook::VIDEO_DELETE_FIELDS)
+    } else if id.strip_prefix(page).is_some_and(|rest| rest.starts_with('_')) {
+        facebook::POST_FIELDS.to_string()
+    } else {
+        return Err(not_ours());
+    };
+    let m = api.get(&format!("/{id}"), &[("fields", fields)])?;
+    if video && m["from"]["id"].as_str() != Some(page) {
+        return Err(not_ours());
+    }
+    Ok(m)
+}
+
+/// The post's stage now, refused when it is published and --published was
+/// not given.
+fn allowed(m: &Value, a: &DeleteArgs) -> Result<facebook::Stage, CliError> {
+    let stage = facebook::stage(m, now() as i64);
+    if stage == facebook::Stage::Published && !a.published {
+        return Err(
+            CliError::Usage(format!("{} is already published, or going out now", a.id))
+                .because(PUBLISHED)
+                .with_remedy("add --published to delete a published post with its views, likes and comments"),
+        );
+    }
+    Ok(stage)
+}
+
+/// Whether Facebook no longer has the object. `wait` reads it again for one
+/// that a deletion has yet to reach.
+fn gone(api: &Api<'_, BlockingTransport>, path: &str, wait: bool) -> Result<bool, CliError> {
+    let reads = if wait { GONE_READS } else { 1 };
+    for n in 1..=reads {
+        match api.get(path, &[("fields", "id".to_string())]) {
+            Err(e) if e.exit_code() == 4 => return Ok(true),
+            Err(e) => return Err(e),
+            Ok(_) if n < reads => std::thread::sleep(poll_interval()),
+            Ok(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+fn emit_deleted(ctx: &Ctx, v: Value) -> Result<(), CliError> {
+    output::emit(ctx.json(), "post-delete", v, |v| {
+        let id = v["id"].as_str().unwrap_or("-");
+        match v["would"].as_str() {
+            Some(w) => println!("Dry run: would {w}. Nothing was deleted."),
+            None => println!("Deleted the {} Facebook post {id}.", v["was"].as_str().unwrap_or("")),
+        }
+        if let Some(w) = v["warning"].as_str() {
+            eprintln!("warning: {w}");
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]

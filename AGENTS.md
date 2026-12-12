@@ -16,7 +16,7 @@ piekstra-cli/1 and emits the `social/v1` profile's DTOs (docs/contract.md).
 | `src/commands/mod.rs` | Dispatch, `Ctx`, the hosts (Meta's, or the test root's) |
 | `src/commands/auth.rs` | `auth *`: both sign-ins, status, logout, the apps' ids and secrets, the vault key |
 | `src/commands/sources.rs` | `Signed`: the stored sign-ins as API clients, the Threads token's renewal under the lock |
-| `src/commands/posts.rs` | `posts list\|get\|create\|publish`: the plan and its checks, each platform's publishing flow, the read-back |
+| `src/commands/posts.rs` | `posts list\|get\|create\|publish\|delete`: the plan and its checks, each platform's publishing flow, the read-back, a Facebook post's deletion |
 | `src/commands/comments.rs` | `comments list\|unanswered\|reply`: threads, the answered rule, the reply and its read-back |
 | `src/commands/setup.rs` | `registration`, `accounts list`, `info` |
 | `src/commands/hosting.rs` | `hosting set-r2\|status\|unset`: the R2 bucket in the config, its token in the vault |
@@ -39,7 +39,9 @@ piekstra-cli/1 and emits the `social/v1` profile's DTOs (docs/contract.md).
 - Post through Meta's official APIs only. No automated follows, likes or
   comments on other people's posts. Replying to comments on our own posts
   is the one write on others' words; `comments reply` refuses a comment
-  that is ours or hidden, and there is no like, hide or delete command.
+  that is ours or hidden, and there is no command to like, hide or delete a
+  comment. `posts delete` takes only a post of our own Page, and a published
+  one only with `--published`.
 - A post with a referral link says so in its caption; `posts create`
   refuses an undisclosed one.
 - Accounts and developer apps are created by the owner. Never create one.
@@ -63,7 +65,8 @@ and a bucket's public address (`/public/<host>/…`). `META_TEST_POLL_MS` (also
 hermetic-only) shortens the processing polls and R2's retries.
 `tests/e2e.rs` signs in through the real loopback listener by answering the
 redirect itself; `tests/hosting.rs` posts Threads videos through R2; `tests/blocked.rs` has
-Meta block the account at each step of a command. Each test gets
+Meta block the account at each step of a command; `tests/delete.rs` deletes
+Facebook posts. Each test gets
 its own config directory, named with an atomic counter. Fixtures are
 invented (`tests/fixtures/README.md`); `tests/no_personal_data.rs` enforces
 it.

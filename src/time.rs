@@ -10,6 +10,15 @@ pub fn rfc3339(meta: &str) -> Option<String> {
     parse(meta).map(|t| t.to_string())
 }
 
+/// A time Meta sends as Unix seconds or as text: a Page post's
+/// `scheduled_publish_time` is a number, a video's is text.
+pub fn either(v: &serde_json::Value) -> Option<Timestamp> {
+    match v.as_i64() {
+        Some(secs) => Timestamp::from_second(secs).ok(),
+        None => v.as_str().and_then(parse),
+    }
+}
+
 fn parse(s: &str) -> Option<Timestamp> {
     let s = s.trim();
     s.parse::<Timestamp>().ok().or_else(|| {
@@ -80,6 +89,16 @@ mod tests {
         assert_eq!(rfc3339("2027-01-05T18:00:00Z").as_deref(), Some("2027-01-05T18:00:00Z"));
         assert_eq!(rfc3339("yesterday"), None);
         assert_eq!(from_unix(1_800_000_000), "2027-01-15T08:00:00Z");
+    }
+
+    #[test]
+    fn a_scheduled_time_reads_as_a_number_or_as_text() {
+        let at = |v: serde_json::Value| either(&v).map(|t| t.to_string());
+        let want = Some("2027-01-15T08:00:00Z".to_string());
+        assert_eq!(at(1_800_000_000.into()), want);
+        assert_eq!(at("2027-01-15T08:00:00+0000".into()), want);
+        assert_eq!(at("soon".into()), None);
+        assert_eq!(at(serde_json::Value::Null), None);
     }
 
     #[test]

@@ -148,6 +148,14 @@ impl<'a, T: Transport> Api<'a, T> {
         parse(self.which, &resp)
     }
 
+    /// The JSON of a DELETE. A try that failed may still have deleted it, so
+    /// an error here does not say the object is there.
+    pub fn delete(&self, path: &str) -> Result<Value, CliError> {
+        let url = self.url(path);
+        let resp = self.send(|| HttpRequest::new("DELETE", url.clone()))?;
+        parse(self.which, &resp)
+    }
+
     /// Every item of a list, following `after` cursors until `limit` items or
     /// [`MAX_PAGES`] pages. The bool says whether more were left unread.
     pub fn list(&self, path: &str, query: &[(&str, String)], limit: usize) -> Result<(Vec<Value>, bool), CliError> {
