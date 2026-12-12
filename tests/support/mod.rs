@@ -141,10 +141,10 @@ pub struct State {
     pub blocked_at: Vec<String>,
     /// The same for every request after the first whose path contains this.
     pub blocked_after: Option<String>,
-    /// The same for every request after a DELETE.
-    pub blocked_after_delete: bool,
-    /// Every GET after a DELETE answers code 190.
-    pub expired_after_delete: bool,
+    /// The same for every request after a write.
+    pub blocked_after_write: bool,
+    /// Every GET after a write answers code 190.
+    pub expired_after_write: bool,
     /// Threads fails to fetch the video.
     pub threads_fetch_fails: bool,
     /// The address Threads was last given for a video.
@@ -158,6 +158,12 @@ pub struct State {
     pub upload_fails: bool,
     /// The Page video is scheduled, this many seconds from now.
     pub scheduled_in: Option<i64>,
+    /// The time the Page video was moved to, in Unix seconds.
+    pub moved_to: Option<i64>,
+    /// How a new time is answered.
+    pub moving: Moving,
+    /// Reads that still show the old time after a move.
+    pub move_lag: usize,
     /// Another Page's id, as the one the video is from.
     pub video_from: Option<String>,
     /// How a DELETE is answered.
@@ -184,6 +190,22 @@ pub struct State {
     /// `r2/lifecycle.xml`: 404 for a bucket with none, 403 for a token that
     /// may not read it.
     pub lifecycle_status: Option<u16>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Moving {
+    #[default]
+    Works,
+    /// `{"success": false}`.
+    SaysNo,
+    /// The error Meta also gives for an object it does not have.
+    Unsupported,
+    /// `{"success": true}`, and the time stays.
+    Ignored,
+    /// A 500 with no error of Meta's, and the time stays.
+    ServerError,
+    /// Moved, and the answer is a 502.
+    LostAnswer,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -274,6 +296,22 @@ impl Server {
 
     pub fn set(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.state.lock().unwrap());
+    }
+}
+
+/// A free port for a sign-in's listener, which the binary opens later. It is
+/// below the range the system gives out for port 0 (from 32768 on Linux), so
+/// no other test's server or connection can take it in between.
+fn login_port() -> u16 {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let base = std::process::id() as usize % 10_000;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(n < 10_000, "no free port for a sign-in");
+        let port = 20_000 + ((base + n) % 10_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
     }
 }
 
@@ -368,7 +406,7 @@ fn route(req: &Req, st: &mut State) -> (u16, Value) {
         .blocked_after
         .as_ref()
         .is_some_and(|after| before.iter().any(|r| r.path.contains(after)))
-        || (st.blocked_after_delete && before.iter().any(|r| r.method == "DELETE"));
+        || (st.blocked_after_write && before.iter().any(|r| r.method != "GET"));
     if now_blocked || st.blocked_at.iter().any(|at| p.contains(at)) {
         let api = if p.starts_with("/threads") { "threads" } else { "graph" };
         return (400, fixture(&format!("{api}/error-access-blocked.json")));
@@ -376,7 +414,7 @@ fn route(req: &Req, st: &mut State) -> (u16, Value) {
     if let Some(rest) = p.strip_prefix("/graph/v27.0") {
         let expired = st.expired && !rest.starts_with("/oauth");
         let expired =
-            expired || (st.expired_after_delete && req.method == "GET" && before.iter().any(|r| r.method == "DELETE"));
+            expired || (st.expired_after_write && req.method == "GET" && before.iter().any(|r| r.method != "GET"));
         if expired || st.expired_at.as_deref().is_some_and(|at| rest.ends_with(at)) {
             return (400, fixture("graph/error-expired-token.json"));
         }
@@ -522,11 +560,32 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
                 (200, fixture("graph/fb-video-ready.json"))
             }
         }
+        ("POST", "/300000000000002") => {
+            let at = req.form("scheduled_publish_time").and_then(|t| t.parse().ok());
+            let (moves, answer) = match st.moving {
+                Moving::Works => (true, (200, json!({"success": true}))),
+                Moving::SaysNo => (false, (200, json!({"success": false}))),
+                Moving::Unsupported => (false, not_found()),
+                Moving::Ignored => (false, (200, json!({"success": true}))),
+                Moving::ServerError => (false, (500, json!({}))),
+                Moving::LostAnswer => (true, (502, json!({}))),
+            };
+            if moves {
+                st.moved_to = at;
+            }
+            answer
+        }
         ("GET", "/300000000000002") => {
+            let lags = st.moved_to.is_some() && st.move_lag > 0;
+            st.move_lag -= usize::from(lags);
+            let moved = st.moved_to.filter(|_| !lags);
             let mut v = match st.scheduled_in {
                 Some(secs) => {
                     let mut v = fixture("graph/fb-video-scheduled.json");
-                    let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs);
+                    let at = match moved {
+                        Some(t) => jiff::Timestamp::from_second(t).unwrap(),
+                        None => jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs),
+                    };
                     let at = at.strftime("%Y-%m-%dT%H:%M:%S+0000").to_string();
                     v["scheduled_publish_time"] = at.clone().into();
                     v["status"]["publishing_phase"]["publish_time"] = at.into();
@@ -1008,7 +1067,7 @@ impl Env {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("e2e-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = login_port();
         Env {
             dir,
             server: Server::start(),

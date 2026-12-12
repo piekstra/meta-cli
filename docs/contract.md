@@ -109,6 +109,25 @@ through the R2 bucket (`hosting set-r2`):
 | `draft` | `--hold`: processed and waiting; `posts publish <container_id>` within 24 hours |
 | `dry_run` | checked and not sent: the extras `would`, and the video's `width`, `height` and `seconds` |
 
+## Moving a scheduled post
+
+`post-reschedule/v1` is `{schema, platform, id, status, dry_run,
+was_scheduled_at, scheduled_at, already}` with `url`, `caption`, `would`,
+`verified`, `warning` and `warning_reason` when they have a value. It is
+meta's own document, not one of the profile's. Facebook only.
+
+| Field | |
+|---|---|
+| `status` | `scheduled`, or `dry_run`: the post was read and not changed, and `would` says what would be |
+| `was_scheduled_at`, `scheduled_at` | its time when it was read, and the new one |
+| `already` | `true`: it had that time, and nothing was sent |
+| `verified` | `true`: Facebook shows the new time. `false`: Facebook said it moved it and the read after that failed, as `warning` and `warning_reason` say |
+
+A published post, or one due within two minutes, is exit 2, reason
+`already_published`; a draft and a time outside Facebook's window are exit 2
+too. Exit 5 means the post does not show the new time, and the message says
+which it has, or that it could not be read.
+
 ## Deleting a post
 
 `post-delete/v1` is `{schema, platform, id, status, dry_run, was}` with
@@ -183,6 +202,6 @@ and what it had read by then is not reported.
 Exit 3 from `posts create` means nothing was published. Once Facebook has
 taken a post, a sign-in it then refuses, or a block, is `status: processing`
 with `verified: false` and a `warning`, exit 0, so that nobody sends the post
-again. Any post or reply that went out, or post that was deleted, just
+again. Any post or reply that went out, or post that was moved or deleted, just
 before a block says so the same way: exit 0 with `warning_reason: access_blocked`, which a caller should
 answer as it does the error, by making no more calls.

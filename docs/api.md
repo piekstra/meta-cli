@@ -199,6 +199,20 @@ otherwise; `--facebook-as` overrides.
   (`2027-01-06T18:00:00+0000`), as is its `status.publishing_phase.publish_time`;
   a Page post's is documented as Unix seconds. meta reads both.
 
+## Facebook rescheduling
+
+- `POST /{id}` with `scheduled_publish_time` (Unix seconds) and the Page's
+  token. **Undocumented for a scheduled Reel or video, and unverified**: the
+  Page videos reference says to update a video at the Video endpoint, whose
+  own reference documents no update. The posts guide documents the same
+  request on a Page post, only for what its example changes (`message`), and
+  only for a post the same app made.
+- So `posts reschedule` believes the read after it, not the answer: the new
+  time shows, or it is exit 5 with the time the post has.
+- The window is the one for a new post (the documentation gives none for a
+  change): from 10 minutes, to 29 days for a Reel, 30 days for a post and 6
+  months for a Page video.
+
 ## Facebook deletion
 
 - `DELETE /{id}` with the Page's token, for a video (a Reel included) or a

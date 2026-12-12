@@ -48,7 +48,7 @@ pub enum Command {
     #[command(subcommand)]
     Accounts(AccountsCmd),
     /// Our posts: list them with their counts, read one, post a video,
-    /// delete a Facebook post.
+    /// move or delete a Facebook post.
     #[command(subcommand)]
     Posts(PostsCmd),
     /// Comments on our posts: read a thread, find the ones waiting for an
@@ -179,6 +179,10 @@ pub enum PostsCmd {
     /// gone. Asks first unless --force.
     #[command(visible_alias = "cancel")]
     Delete(DeleteArgs),
+    /// Move a scheduled Facebook post to another time (post-reschedule/v1).
+    /// Reads it first, refuses one already published, or due within two
+    /// minutes, and reads the new time back. Asks first unless --force.
+    Reschedule(RescheduleArgs),
 }
 
 #[derive(Args, Debug)]
@@ -284,6 +288,24 @@ pub struct PublishArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Publish without asking (required with --json or without a terminal).
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RescheduleArgs {
+    /// The post's id, as `posts create` printed it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// The new time (RFC 3339, e.g. 2027-01-05T18:00:00-05:00): at least 10
+    /// minutes ahead, a Reel up to 29 days, another post up to 30 days and a
+    /// Page video up to 6 months.
+    #[arg(long, value_name = "TIME", visible_alias = "publish-at")]
+    pub at: String,
+    /// Read the post and show what would change, without changing it.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Move it without asking (required with --json or without a terminal).
     #[arg(long)]
     pub force: bool,
 }

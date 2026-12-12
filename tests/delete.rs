@@ -142,6 +142,7 @@ fn a_server_error_is_not_called_a_refusal() {
         "{v}"
     );
     assert!(v["error"].get("reason").is_none(), "{v}");
+    assert!(v["error"]["remedy"].as_str().unwrap().contains("posts get"), "{v}");
 }
 
 #[test]
@@ -150,7 +151,7 @@ fn a_deletion_nothing_confirms_is_not_called_either_way() {
         let env = scheduled(3600);
         env.server.set(|s| {
             s.delete = how;
-            s.expired_after_delete = true;
+            s.expired_after_write = true;
         });
         let (code, v) = delete(&env, VIDEO, &["--force"]);
         assert_eq!(code, 5, "{v}");
@@ -211,7 +212,7 @@ fn a_block_after_a_failed_deletion_is_the_error() {
     let env = scheduled(3600);
     env.server.set(|s| {
         s.delete = Deletion::Refused;
-        s.blocked_after_delete = true;
+        s.blocked_after_write = true;
     });
     let (code, v) = delete(&env, VIDEO, &["--force"]);
     assert_eq!((code, &v["error"]["reason"]), (3, &"access_blocked".into()), "{v}");
@@ -221,7 +222,7 @@ fn a_block_after_a_failed_deletion_is_the_error() {
 #[test]
 fn a_block_after_the_deletion_is_a_warning() {
     let env = scheduled(3600);
-    env.server.set(|s| s.blocked_after_delete = true);
+    env.server.set(|s| s.blocked_after_write = true);
     let (code, v) = delete(&env, VIDEO, &["--force"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(
