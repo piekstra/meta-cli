@@ -6,6 +6,7 @@ pub mod comments;
 pub mod config;
 pub mod hosting;
 pub mod posts;
+pub mod profiles;
 pub mod setup;
 pub mod sources;
 
@@ -13,16 +14,17 @@ use std::path::PathBuf;
 
 use clap::CommandFactory;
 use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_config::profile::ProfileName;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, CommonArgs};
 use pk_cli_selfupdate::Updater;
 use serde_json::Value;
 
-use crate::cli::{AccountsCmd, Cli, Command};
+use crate::cli::{AccountsCmd, Cli, Command, ConfigCmd};
 use crate::config::Config;
 use crate::platform::Platform;
 use crate::store::{self, Store};
-use crate::{BIN, REPO};
+use crate::{BIN, CMD, REPO};
 
 /// Points every Meta host (Graph, Threads, the sign-in pages and the upload
 /// host) and R2's (its S3 endpoint and the bucket's public address) at one
@@ -32,9 +34,18 @@ use crate::{BIN, REPO};
 pub const TEST_ROOT_ENV: &str = "META_TEST_ROOT";
 
 pub fn run(cli: &Cli) -> Result<(), CliError> {
-    let ctx = Ctx::new(cli.common.clone(), cli.config.clone(), cli.platform);
+    let mut ctx = Ctx::new(cli.common.clone(), cli.config.clone(), cli.platform);
+    // `--profile` first, before any keychain or network work: a command
+    // that touches an account names one, and there is no default.
+    match needs_profile(cli) {
+        Need::Always => ctx.require_profile(cli.profile.profile.as_deref())?,
+        Need::IfGiven if cli.profile.profile.is_some() => ctx.require_profile(cli.profile.profile.as_deref())?,
+        _ => {}
+    }
+    let ctx = ctx;
     match &cli.command {
         Command::Auth(cmd) => auth::run(&ctx, cmd),
+        Command::Profiles(cmd) => profiles::run(&ctx, cmd),
         Command::Registration => setup::registration(&ctx),
         Command::Accounts(AccountsCmd::List) => setup::accounts(&ctx),
         Command::Posts(cmd) => posts::run(&ctx, cmd),
@@ -57,10 +68,51 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
     }
 }
 
+/// Whether a command needs `--profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// It touches an account or its credentials.
+    Always,
+    /// It touches none, and shows one profile's settings when given one.
+    IfGiven,
+    /// It touches none (`info`, `profiles`, `self-update`, `completions`,
+    /// `config path`).
+    Never,
+}
+
+/// Which commands need `--profile` (DESIGN.md §2.5): every one that touches
+/// an account or its credentials. `config set` and `config unset` need it
+/// for the keys kept per profile only.
+pub fn needs_profile(cli: &Cli) -> Need {
+    match &cli.command {
+        Command::Auth(_)
+        | Command::Accounts(_)
+        | Command::Posts(_)
+        | Command::Comments(_)
+        | Command::Api(_)
+        | Command::Hosting(_) => Need::Always,
+        Command::Config(ConfigCmd::Set { key, .. } | ConfigCmd::Unset { key }) => {
+            if crate::config::ACCOUNT_KEYS.contains(&key.as_str()) {
+                Need::Always
+            } else {
+                Need::IfGiven
+            }
+        }
+        Command::Config(ConfigCmd::Show) | Command::Registration => Need::IfGiven,
+        Command::Config(ConfigCmd::Path)
+        | Command::Profiles(_)
+        | Command::SelfUpdate(_)
+        | Command::Completions { .. }
+        | Command::Info => Need::Never,
+    }
+}
+
 pub struct Ctx {
     pub common: CommonArgs,
     pub store_cfg: ConfigStore,
     pub platform: Option<Platform>,
+    /// The profile this run acts on, once `--profile` has been checked.
+    pub profile: Option<ProfileName>,
 }
 
 impl Ctx {
@@ -69,7 +121,31 @@ impl Ctx {
             common,
             store_cfg: ConfigStore::new(BIN).with_override(config),
             platform,
+            profile: None,
         }
+    }
+
+    /// Check `--profile` against the configured profiles (exit 2 listing
+    /// them when it is missing or unknown) and act on it from here on.
+    pub fn require_profile(&mut self, given: Option<&str>) -> Result<(), CliError> {
+        let file: Config = self.store_cfg.load()?;
+        let name = pk_cli_config::profile::require(given, &file.profiles, BIN)?;
+        crate::set_profile(name.as_str());
+        self.profile = Some(name);
+        Ok(())
+    }
+
+    /// The profile this run acts on; an error when the command never
+    /// checked one (a bug: [`needs_profile`] decides).
+    pub fn profile(&self) -> Result<&ProfileName, CliError> {
+        self.profile
+            .as_ref()
+            .ok_or_else(|| CliError::Other("this command runs without a profile".into()))
+    }
+
+    /// The config file as it is on disk, every profile included.
+    pub fn config_file(&self) -> Result<Config, CliError> {
+        self.store_cfg.load()
     }
 
     pub fn json(&self) -> bool {
@@ -82,17 +158,45 @@ impl Ctx {
         }
     }
 
+    /// The settings as this run's profile sees them: this machine's at the
+    /// top level, with the account fields replaced by the profile's own.
+    /// The profile that adopted the pre-profiles sign-in reads the old
+    /// top-level fields until its first change moves them under its name.
+    /// Without a profile, the file as it is.
     pub fn config(&self) -> Result<Config, CliError> {
-        self.store_cfg.load()
+        let mut file = self.config_file()?;
+        if let Some(name) = &self.profile {
+            let account = account_of(&file, name)?;
+            file.set_account(account);
+        }
+        Ok(file)
     }
 
+    /// Save `cfg`, a view [`Ctx::config`] gave: this machine's settings at
+    /// the top level, and the account fields under the profile. Saving for
+    /// the adopted profile moves the old top-level account fields under its
+    /// name.
     pub fn save_config(&self, cfg: &Config) -> Result<(), CliError> {
-        self.store_cfg.save(cfg)
+        let Some(name) = &self.profile else {
+            return self.store_cfg.save(cfg);
+        };
+        let mut file = self.config_file()?;
+        file.graph_version = cfg.graph_version.clone();
+        file.redirect_page = cfg.redirect_page.clone();
+        file.port = cfg.port;
+        file.profiles.set_settings(name, &cfg.account())?;
+        if file.profiles.legacy_credential(name).is_some() {
+            file.set_account(crate::config::Account::default());
+        }
+        self.store_cfg.save(&file)
     }
 
-    /// The vault. Opening it reads no keychain item.
+    /// The vault, with this run's profile's entries. Opening it reads no
+    /// keychain item.
     pub fn store(&self) -> Result<Store, CliError> {
-        Store::open()
+        let name = self.profile()?;
+        let adopted = self.config_file()?.profiles.legacy_credential(name).is_some();
+        Store::open(if adopted { None } else { Some(name.as_str()) })
     }
 
     /// The renewal lock: meta's own, or a test's beside its config.
@@ -150,6 +254,17 @@ impl Ctx {
                 "{what} needs --platform instagram, facebook or threads (or META_PLATFORM)"
             ))
         })
+    }
+}
+
+/// `name`'s account settings: its own, or for the profile that adopted the
+/// pre-profiles sign-in and has none of its own yet, the old top-level ones.
+pub fn account_of(file: &Config, name: &ProfileName) -> Result<crate::config::Account, CliError> {
+    let own: crate::config::Account = file.profiles.settings(name)?;
+    if own.is_empty() && file.profiles.legacy_credential(name).is_some() {
+        Ok(file.account())
+    } else {
+        Ok(own)
     }
 }
 
@@ -211,7 +326,7 @@ pub fn check_id(id: &str, what: &str) -> Result<(), CliError> {
         Ok(())
     } else {
         Err(CliError::Usage(format!(
-            "`{}` is not a {what} id (digits; `{BIN} posts list` shows them)",
+            "`{}` is not a {what} id (digits; `{CMD} posts list` shows them)",
             crate::dto::one_line(id, 40)
         )))
     }

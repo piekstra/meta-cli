@@ -25,7 +25,7 @@ address meta prints or quotes in an error carries one. The one exception is
 Meta's own design: the Threads long-lived token exchange and renewal are
 GET requests with the token and the app secret in the query, sent only to
 graph.threads.com over https. A list's next page is read with its cursor on
-meta's own path, never by following the address Meta sends. `meta api`
+meta's own path, never by following the address Meta sends. `meta --profile <NAME> api`
 takes a path on the API's versioned root, so its token reaches no other
 host.
 
@@ -54,12 +54,13 @@ The Page's token has no expiry of its own. The Threads token lasts 60 days
 and is renewed under the family's refresh lock
 (`~/.config/meta/token-refresh.lock`) once it is a day old and within 30
 days of expiring, so two meta processes never renew at once. The long-lived
-user token lasts about 60 days; `meta auth login` again renews it.
+user token lasts about 60 days; `meta --profile <NAME> auth login` again renews it.
 
 ## Revoking
 
-`meta auth logout` removes both sign-ins (`--only facebook|threads` for
-one); `--forget` also removes the app secrets and the vault's key. A
+`meta --profile <NAME> auth logout` removes both sign-ins (`--only facebook|threads` for
+one); `--forget` also removes the profile's app secrets and R2 token, and the
+vault's key once no profile keeps anything in it. A
 sign-in can also be removed at Meta: Facebook Settings > Business
 integrations, and Threads Settings > Account > Website permissions.
 

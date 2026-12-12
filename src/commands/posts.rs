@@ -31,7 +31,7 @@ use crate::dto::{one_line, Post, PostCreate};
 use crate::graph::{self, Api, Which, REFUSED};
 use crate::mp4::{self, VideoInfo};
 use crate::platform::Platform;
-use crate::{facebook, instagram, r2, sigv4, store, threads, time, upload, BIN};
+use crate::{facebook, instagram, r2, sigv4, store, threads, time, upload, CMD};
 
 /// Between two reads of a container's or a video's processing state.
 const POLL: Duration = Duration::from_secs(10);
@@ -764,7 +764,7 @@ fn emit_created(ctx: &Ctx, v: Value) -> Result<(), CliError> {
             Some("draft") => {
                 let c = v["container_id"].as_str().unwrap_or("-");
                 println!(
-                    "Held on {place}: container {c}. `{BIN} posts publish {c} --platform {place}` publishes it, within 24 hours."
+                    "Held on {place}: container {c}. `{CMD} posts publish {c} --platform {place}` publishes it, within 24 hours."
                 )
             }
             Some("scheduled") => println!(
@@ -774,7 +774,7 @@ fn emit_created(ctx: &Ctx, v: Value) -> Result<(), CliError> {
             ),
             Some("processing") => println!(
                 "Sent to {place} ({id}); Meta is still processing it and finishes it on its own. \
-                 `{BIN} posts get {id} --platform {place}` shows it."
+                 `{CMD} posts get {id} --platform {place}` shows it."
             ),
             _ => println!("Published to {place}: {} ({id})", v["url"].as_str().unwrap_or("-")),
         }
@@ -884,7 +884,7 @@ fn threads_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, CliE
         if by_link && e.message().contains("DOWNLOAD") {
             e.with_remedy(format!(
                 "R2 served the signed link to meta, and Threads did not fetch it; try again, or give Threads a \
-                 public address: the bucket's public access on, then `{BIN} hosting set-r2 --public-url <URL>`"
+                 public address: the bucket's public access on, then `{CMD} hosting set-r2 --public-url <URL>`"
             ))
         } else {
             e
@@ -1053,7 +1053,7 @@ fn facebook_create(ctx: &Ctx, signed: &Signed, plan: &Plan) -> Result<Value, Cli
 /// `/upload:<id>`, and the answer's handle names the file to `videos`.
 fn upload_session(signed: &Signed, plan: &Plan, user_token: &str) -> Result<String, CliError> {
     let app_id = signed.cfg.app_id.clone().ok_or_else(|| {
-        CliError::Usage("the Meta app id is not set".into()).with_remedy(format!("`{BIN} auth set-app --app-id <ID>`"))
+        CliError::Usage("the Meta app id is not set".into()).with_remedy(format!("`{CMD} auth set-app --app-id <ID>`"))
     })?;
     let api = Api::new(
         &signed.transport,
@@ -1103,7 +1103,7 @@ fn check_upload(answer: upload::Answer) -> Result<(), CliError> {
     } else if graph::says_blocked(&answer.body) {
         Err(graph::access_blocked(&answer.reason()))
     } else if answer.status == 401 || answer.status == 403 {
-        Err(CliError::Auth(answer.reason()).with_remedy(format!("`{BIN} auth status --check`")))
+        Err(CliError::Auth(answer.reason()).with_remedy(format!("`{CMD} auth status --check`")))
     } else {
         Err(CliError::Upstream(answer.reason()).because(REFUSED))
     }
@@ -1175,7 +1175,7 @@ fn wait_ready(
                 wait.as_secs() / 60
             ))
             .with_remedy(format!(
-                "`{BIN} posts publish {container} --platform {}` once it is ready",
+                "`{CMD} posts publish {container} --platform {}` once it is ready",
                 p.name()
             )));
         }
@@ -1268,7 +1268,7 @@ fn absolute(u: &str) -> String {
 
 fn already_published(p: Platform, container: &str) -> CliError {
     CliError::Usage(format!("the {} container {container} is already published", p.title()))
-        .with_remedy(format!("`{BIN} posts list --platform {}` shows it", p.name()))
+        .with_remedy(format!("`{CMD} posts list --platform {}` shows it", p.name()))
 }
 
 // ---------------------------------------------------------------- publish

@@ -32,7 +32,7 @@ use crate::cli::{AuthCmd, LoginArgs, LogoutArgs, Service, SetAppArgs, StatusArgs
 use crate::config::Config;
 use crate::graph::{self, Api, Which};
 use crate::store::{self, FacebookSession, Store, ThreadsSession};
-use crate::{now, time, BIN};
+use crate::{now, time, BIN, CMD};
 
 pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
     match cmd {
@@ -81,7 +81,7 @@ fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
         if id.is_none() {
             return Err(
                 CliError::Usage(format!("the {} app id is not set", service_name(*s))).with_remedy(format!(
-                    "`{BIN} auth set-app{flag} --app-id <ID> --stdin` (`{BIN} registration` says where)"
+                    "`{CMD} auth set-app{flag} --app-id <ID> --stdin` (`{BIN} registration` says where)"
                 )),
             );
         }
@@ -115,7 +115,7 @@ fn login(ctx: &Ctx, a: &LoginArgs) -> Result<(), CliError> {
                     let again = if graph::is_blocked(&e) {
                         String::new()
                     } else {
-                        format!(" `{BIN} auth login --only threads` tries it again.")
+                        format!(" `{CMD} auth login --only threads` tries it again.")
                     };
                     ctx.note(format!("The Facebook sign-in is stored; Threads failed.{again}"));
                 }
@@ -173,7 +173,7 @@ impl Run<'_> {
             ))
             .because(Reason::NoCredential)
             .with_remedy(format!(
-                "`{BIN} auth set-app{flag} --stdin` with the secret on standard input"
+                "`{CMD} auth set-app{flag} --stdin` with the secret on standard input"
             ))
         })
     }
@@ -309,7 +309,7 @@ impl Run<'_> {
             .collect();
         if !missing.is_empty() {
             self.ctx.note(format!(
-                "warning: not granted: {}. The commands that need them will fail until `{BIN} auth login --only facebook` allows them.",
+                "warning: not granted: {}. The commands that need them will fail until `{CMD} auth login --only facebook` allows them.",
                 missing.join(", ")
             ));
         }
@@ -422,7 +422,7 @@ fn choose_page<'a>(pages: &'a [Value], wanted: Option<&str>) -> Result<&'a Value
     };
     if pages.is_empty() {
         return Err(CliError::NotFound("the sign-in reaches no Facebook Page".into()).with_remedy(format!(
-            "choose the Page on Facebook's consent page (`{BIN} auth login --only facebook`); the Facebook user needs full control of it"
+            "choose the Page on Facebook's consent page (`{CMD} auth login --only facebook`); the Facebook user needs full control of it"
         )));
     }
     if let Some(w) = wanted {
@@ -497,7 +497,7 @@ fn token_refused(resp: &HttpResponse, v: &Value, who: &str) -> CliError {
     CliError::Auth(format!("{who} refused the sign-in ({}): {msg}", resp.status))
         .because(Reason::CredentialRefused)
         .with_remedy(format!(
-            "check the app id, its secret and the redirect URI (`{BIN} registration`), then `{BIN} auth login` again"
+            "check the app id, its secret and the redirect URI (`{BIN} registration`), then `{CMD} auth login` again"
         ))
 }
 
@@ -633,7 +633,13 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
     let th = a.only.is_none_or(|s| s == Service::Threads);
     let facebook_deleted = fb && lock.forget(|| store.delete(store::FACEBOOK))?;
     let threads_deleted = th && lock.forget(|| store.delete(store::THREADS))?;
-    let cleared = if a.forget { lock.forget(|| store.clear())? } else { 0 };
+    let cleared = if a.forget { lock.forget(|| store.forget())? } else { 0 };
+    // The vault's key serves every profile: it goes, with any file that no
+    // longer decrypts, once no profile keeps anything in the vault.
+    let key_removed = a.forget && !super::profiles::anything_kept(&ctx.config_file()?, store.vault())? && {
+        lock.forget(|| store.clear())?;
+        true
+    };
     let mut cfg = ctx.config()?;
     if fb {
         cfg.page_id = None;
@@ -654,6 +660,7 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
             "threads_deleted": threads_deleted,
             "forgot": a.forget,
             "entries_cleared": cleared,
+            "key_removed": key_removed,
         }),
         |_| {
             let said = |done: bool, what: &str| {
@@ -670,7 +677,10 @@ fn logout(ctx: &Ctx, a: &LogoutArgs) -> Result<(), CliError> {
                 println!("{}", said(threads_deleted, "Threads"));
             }
             if a.forget {
-                println!("The app secrets, the R2 token and the vault's key are removed too.");
+                println!("The profile's app secrets and R2 token are removed too.");
+                if key_removed {
+                    println!("No profile keeps anything in the vault now, so its key is removed as well.");
+                }
             }
         },
     );

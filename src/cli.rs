@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use pk_cli_config::profile::command::ProfilesCommand;
+use pk_cli_config::profile::ProfileArg;
 use pk_cli_core::CommonArgs;
 use pk_cli_selfupdate::SelfUpdateArgs;
 
@@ -18,6 +20,13 @@ use crate::platform::Platform;
 pub struct Cli {
     #[command(flatten)]
     pub common: CommonArgs,
+
+    /// `--profile <NAME>`: the profile (one account: a Page, its Instagram
+    /// account and a Threads profile) a command acts on. Required by every
+    /// command that touches an account or its credentials; there is no
+    /// default and no environment variable.
+    #[command(flatten)]
+    pub profile: ProfileArg,
 
     /// Config file location (default ~/.config/meta/config.json).
     #[arg(long, global = true, value_name = "PATH", env = "META_CONFIG")]
@@ -39,9 +48,15 @@ pub enum Command {
     /// Threads, store the app's secrets, and the stored sign-ins.
     #[command(subcommand)]
     Auth(AuthCmd),
+    /// The profiles on this machine, one account each: list, add, rename,
+    /// remove, and adopt the sign-in kept before meta had profiles. Needs no
+    /// --profile.
+    #[command(subcommand)]
+    Profiles(ProfilesCommand),
     /// What the owner sets up at developers.facebook.com for meta: the app,
     /// its use cases, the redirect URIs and the permissions
-    /// (registration/v1). Reads no secret and makes no request.
+    /// (registration/v1). Reads no secret and makes no request. Needs no
+    /// --profile; with one, says whether that profile's apps are set.
     Registration,
     /// The accounts the sign-ins reach: the Facebook Page, its Instagram
     /// account and the Threads profile (account-list/v1).
@@ -91,8 +106,9 @@ pub enum AuthCmd {
     /// The sign-ins and whether they still work (auth-status/v1). Reads the
     /// Keychain only with --check.
     Status(StatusArgs),
-    /// Remove the stored sign-ins; --forget also removes the app secrets, the
-    /// R2 token and the vault's key.
+    /// Remove the profile's stored sign-ins; --forget also removes its app
+    /// secrets and R2 token, and the vault's key once no profile keeps
+    /// anything in it.
     Logout(LogoutArgs),
     /// Store the app: its id in the config, and its secret, read from
     /// standard input, in the Keychain vault. --threads for the Threads app
@@ -133,7 +149,8 @@ pub struct LogoutArgs {
     /// Remove this one only (default both).
     #[arg(long, value_enum, value_name = "SERVICE")]
     pub only: Option<Service>,
-    /// Also remove the app secrets, the R2 token and the vault's key.
+    /// Also remove the profile's app secrets and R2 token, and the vault's
+    /// key once no profile keeps anything in it.
     #[arg(long, conflicts_with = "only")]
     pub forget: bool,
 }
@@ -402,10 +419,10 @@ pub struct HostingStatusArgs {
 pub enum ConfigCmd {
     /// Where the config file is.
     Path,
-    /// The settings.
+    /// The settings: the whole file, or with --profile that profile's view.
     Show,
-    /// Set one (app_id, threads_app_id, config_id, page, graph_version,
-    /// redirect_page, port).
+    /// Set one: per profile (with --profile) app_id, threads_app_id,
+    /// config_id, page; this machine's graph_version, redirect_page, port.
     Set { key: String, value: String },
     /// Remove one.
     Unset { key: String },

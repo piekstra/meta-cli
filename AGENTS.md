@@ -13,7 +13,8 @@ piekstra-cli/1 and emits the `social/v1` profile's DTOs (docs/contract.md).
 | File | What it owns |
 |---|---|
 | `src/cli.rs` | The command tree |
-| `src/commands/mod.rs` | Dispatch, `Ctx`, the hosts (Meta's, or the test root's) |
+| `src/commands/mod.rs` | Dispatch, which commands need `--profile` (`needs_profile`), `Ctx` (the profile's view of the config and its vault entries), the hosts (Meta's, or the test root's) |
+| `src/commands/profiles.rs` | `profiles *` (cli-common's `ProfilesCommand`): the `ProfileHost`, a profile's vault entries moved and removed, the pre-profiles sign-in found for `adopt` |
 | `src/commands/auth.rs` | `auth *`: both sign-ins, status, logout, the apps' ids and secrets, the vault key |
 | `src/commands/sources.rs` | `Signed`: the stored sign-ins as API clients, the Threads token's renewal under the lock |
 | `src/commands/posts.rs` | `posts list\|get\|create\|publish`: the plan and its checks, each platform's publishing flow, the read-back |
@@ -33,6 +34,19 @@ piekstra-cli/1 and emits the `social/v1` profile's DTOs (docs/contract.md).
 | `src/config.rs` | Non-secret settings |
 | `docs/callback.html` | The https redirect page that forwards a sign-in's answer to the local listener (GitHub Pages) |
 | `docs/api.md` | Every endpoint, how it answers, and the traps |
+
+## Profiles
+
+Every command that touches an account or its credentials needs `--profile
+<NAME>` (cli-common DESIGN.md §2.5): no default, no environment variable, a
+lone profile never picked. `commands::needs_profile` decides which; the check
+runs in `commands::run` before any vault or network work. A profile's
+settings are `profiles.<name>` in the config (`config::Account`), its secrets
+the vault entries `<name>/<entry>` (`store::ENTRIES`). The profile that
+adopted the pre-profiles sign-in (`profiles adopt`) reads the bare entry
+names and the old top-level settings; never rename or move them, and never
+touch the vault's keychain item. A message naming an account command uses
+`{CMD}` (`meta --profile <name>`), not `{BIN}`.
 
 ## Rules from the owner
 
@@ -92,4 +106,4 @@ lifecycle rules and warns when none covers `threads/`.
 `make verify` is the gate and mirrors CI. Release by pushing a tag `v*`
 matching `Cargo.toml`'s version (`.github/workflows/release.yml`), with the
 owner's word. Install with `make install`, which signs the binary; run
-`meta auth key` once with someone at the screen after each new binary.
+`meta --profile <NAME> auth key` once with someone at the screen after each new binary.

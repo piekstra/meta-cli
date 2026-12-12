@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use crate::config::R2Settings;
 use crate::sigv4::{self, Credentials, Scope};
 use crate::store::R2Credentials;
-use crate::{now, BIN};
+use crate::{now, BIN, CMD};
 
 /// Where meta's objects go in the bucket.
 pub const KEY_PREFIX: &str = "threads/";
@@ -423,10 +423,10 @@ impl<'a, T: Transport> Bucket<'a, T> {
                 .because(Reason::CredentialRefused)
                 .with_remedy(format!(
                     "the R2 API token needs Object Read & Write on the bucket {bucket}; store a new one with \
-                     `{BIN} hosting set-r2 --access-key-id <ID> --stdin`"
+                     `{CMD} hosting set-r2 --access-key-id <ID> --stdin`"
                 )),
             (404, _) => CliError::Upstream(said).with_remedy(format!(
-                "check the account id and the bucket name (`{BIN} hosting status`); meta uses R2's default \
+                "check the account id and the bucket name (`{CMD} hosting status`); meta uses R2's default \
                  endpoint, which does not reach a bucket in the EU or FedRAMP jurisdiction"
             )),
             _ => CliError::Upstream(said),
@@ -584,10 +584,10 @@ pub fn check_public<T: Transport>(transport: &T, probe: &str, shown: &str, len: 
     };
     let off = format!(
         "turn on the bucket's public access (R2 > the bucket > Settings > Public Development URL > Enable, or \
-         a custom domain), and check that it is the address `{BIN} hosting status` shows"
+         a custom domain), and check that it is the address `{CMD} hosting status` shows"
     );
     let elsewhere = format!(
-        "check that --public-url is this bucket's public address (`{BIN} hosting status`; R2 > the bucket > \
+        "check that --public-url is this bucket's public address (`{CMD} hosting status`; R2 > the bucket > \
          Settings)"
     );
     let mut attempt = 0;

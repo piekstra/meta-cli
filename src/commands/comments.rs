@@ -18,7 +18,7 @@ use super::{check_id, to_json, Ctx};
 use crate::cli::{CommentsCmd, CommentsListArgs, ListArgs, ReplyArgs, UnansweredArgs};
 use crate::dto::{self, one_line, Comment, CommentReply, FailedPost, Unanswered, Waiting};
 use crate::platform::Platform;
-use crate::{facebook, graph, instagram, threads, BIN};
+use crate::{facebook, graph, instagram, threads, CMD};
 
 /// The most comments read from one post (Meta's pages of 25 to 100).
 const MAX_COMMENTS: usize = 1000;
@@ -287,7 +287,7 @@ fn reply(ctx: &Ctx, a: &ReplyArgs) -> Result<(), CliError> {
     let t = read(&signed, platform, &post_id)?;
     let (top, target) = dto::find(&t.comments, &comment_id).ok_or_else(|| {
         CliError::NotFound(format!("post {post_id} has no comment {comment_id} meta can read")).with_remedy(format!(
-            "`{BIN} comments list {post_id} --platform {}`",
+            "`{CMD} comments list {post_id} --platform {}`",
             platform.name()
         ))
     })?;

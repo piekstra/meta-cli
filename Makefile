@@ -57,15 +57,20 @@ smoke: build
 	@./target/debug/$(BIN) info >/dev/null
 	@./target/debug/$(BIN) completions bash >/dev/null
 	@rm -rf target/smoke-config
-	@$(HERMETIC) ./target/debug/$(BIN) auth status --json >/dev/null
-	@$(HERMETIC) ./target/debug/$(BIN) registration --json >/dev/null
-	@$(HERMETIC) ./target/debug/$(BIN) hosting status --json >/dev/null
 	@$(HERMETIC) ./target/debug/$(BIN) posts list --json >/dev/null 2>&1; \
+		test $$? -eq 2 || { echo "smoke: an account command without --profile did not exit 2"; exit 1; }
+	@$(HERMETIC) ./target/debug/$(BIN) profiles add smoke --json >/dev/null
+	@$(HERMETIC) ./target/debug/$(BIN) profiles list --json >/dev/null
+	@$(HERMETIC) ./target/debug/$(BIN) --profile smoke auth status --json >/dev/null
+	@$(HERMETIC) ./target/debug/$(BIN) --profile smoke registration --json >/dev/null
+	@$(HERMETIC) ./target/debug/$(BIN) --profile smoke hosting status --json >/dev/null
+	@$(HERMETIC) ./target/debug/$(BIN) --profile smoke posts list --json >/dev/null 2>&1; \
 		test $$? -eq 3 || { echo "smoke: a read without a sign-in did not exit 3"; exit 1; }
 	@for c in "auth login" "auth status" "auth logout" "auth set-app" "auth key" registration \
 		"accounts list" "posts list" "posts get" "posts create" "posts publish" \
 		"comments list" "comments unanswered" "comments reply" api \
-		"config show" "config set" "hosting set-r2" "hosting status" "hosting unset"; do \
+		"config show" "config set" "hosting set-r2" "hosting status" "hosting unset" \
+		"profiles list" "profiles add" "profiles rename" "profiles remove" "profiles adopt"; do \
 		./target/debug/$(BIN) $$c --help >/dev/null || exit 1; done
 	@echo "smoke ok"
 

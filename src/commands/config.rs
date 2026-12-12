@@ -22,6 +22,14 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
             let mut v = to_json(&cfg)?;
             v["graph_version"] = cfg.graph_version().into();
             v["port"] = cfg.port().into();
+            // With --profile, that profile's view: its own settings and this
+            // machine's, without the other profiles'.
+            if let Some(name) = &ctx.profile {
+                if let Some(m) = v.as_object_mut() {
+                    m.remove("profiles");
+                }
+                v["profile"] = name.as_str().into();
+            }
             output::emit(ctx.json(), "config", v, |v| output::kv(v, 0));
         }
         ConfigCmd::Set { key, value } => {

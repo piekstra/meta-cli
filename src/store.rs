@@ -16,6 +16,13 @@
 //!
 //! A run with nothing stored reads no keychain item at all.
 //!
+//! Each profile keeps its entries under its own name, `<profile>/<entry>`
+//! ([`Store::for_profile`]); the vault and its one key serve every profile,
+//! so adding one asks the keychain for nothing new. The sign-in kept before
+//! meta had profiles is the entries under their bare names ([`ENTRIES`]);
+//! the profile that adopted it (`meta profiles adopt <NAME>`) reads them
+//! there, unmoved.
+//!
 //! [`KEYCHAIN_SERVICE_ENV`] is for the tests and the smoke run: while it is
 //! set, the vault is under `$XDG_CONFIG_HOME/meta/vault`, which must then be
 //! set, and its key is a file beside it ([`TestFileKeys`]), not a keychain
@@ -30,7 +37,7 @@ use pk_cli_secrets::Secret;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::BIN;
+use crate::{BIN, CMD};
 
 /// Names the keychain service holding the vault's key instead of
 /// `piekstra.meta`, and moves the vault under `$XDG_CONFIG_HOME`. For the
@@ -42,6 +49,11 @@ pub const THREADS_APP_SECRET: &str = "threads-app-secret";
 pub const FACEBOOK: &str = "facebook-session";
 pub const THREADS: &str = "threads-session";
 pub const R2: &str = "r2-credentials";
+
+/// Every entry one account keeps, each under `<profile>/` (or, for the
+/// adopted pre-profiles sign-in, its bare name). The order is the one
+/// `profiles adopt` looks in.
+pub const ENTRIES: [&str; 5] = [FACEBOOK, THREADS, APP_SECRET, THREADS_APP_SECRET, R2];
 
 /// The Facebook Login sign-in: one item, so a rebuilt binary asks once.
 #[derive(Clone, Serialize, Deserialize)]
@@ -123,33 +135,43 @@ impl std::fmt::Debug for R2Credentials {
     }
 }
 
-/// meta's vault.
+/// meta's vault, as one profile sees it.
 #[derive(Clone)]
 pub struct Store {
     vault: Arc<Vault>,
+    /// `<profile>/` before each entry's name; `None` for the bare names the
+    /// adopted pre-profiles sign-in keeps.
+    prefix: Option<String>,
 }
 
 impl Store {
     /// The store every command uses: the vault of `piekstra.meta`, or with
-    /// [`KEYCHAIN_SERVICE_ENV`] a test's.
-    pub fn open() -> Result<Store, CliError> {
-        let vault = if hermetic() {
-            let dir = test_vault_dir()?;
-            Vault::new(
-                TestFileKeys {
-                    dir: dir.with_file_name("test-keys"),
-                },
-                dir,
-            )
-        } else {
-            Vault::for_binary(BIN)?
-        };
-        Ok(Store { vault: Arc::new(vault) })
+    /// [`KEYCHAIN_SERVICE_ENV`] a test's, with each entry under `prefix/`
+    /// (`None`: the bare names of the adopted pre-profiles sign-in).
+    pub fn open(prefix: Option<&str>) -> Result<Store, CliError> {
+        Ok(Store::with_vault(open_vault()?).for_profile(prefix))
     }
 
-    /// A store over `vault`: the unit tests' in-memory one.
+    /// A store over `vault` with bare names: the unit tests' in-memory one.
     pub fn with_vault(vault: Vault) -> Store {
-        Store { vault: Arc::new(vault) }
+        Store {
+            vault: Arc::new(vault),
+            prefix: None,
+        }
+    }
+
+    /// This store with its entries under `prefix/` (`None`: bare names).
+    pub fn for_profile(mut self, prefix: Option<&str>) -> Store {
+        self.prefix = prefix.map(|p| format!("{p}/"));
+        self
+    }
+
+    /// The vault entry's full name for one of [`ENTRIES`].
+    pub fn entry(&self, name: &str) -> String {
+        match &self.prefix {
+            Some(p) => format!("{p}{name}"),
+            None => name.to_string(),
+        }
     }
 
     pub fn vault(&self) -> &Vault {
@@ -157,24 +179,37 @@ impl Store {
     }
 
     pub fn secret(&self, name: &str) -> Result<Option<Secret>, CliError> {
-        self.vault.get(name).map_err(remedied)
+        self.vault.get(&self.entry(name)).map_err(remedied)
     }
 
     pub fn set_secret(&self, name: &str, secret: &Secret) -> Result<(), CliError> {
-        self.vault.put(name, secret).map_err(remedied)
+        self.vault.put(&self.entry(name), secret).map_err(remedied)
     }
 
     /// Whether an entry is stored, without reading the key.
     pub fn has(&self, name: &str) -> Result<bool, CliError> {
-        self.vault.contains(name)
+        self.vault.contains(&self.entry(name))
     }
 
     /// Remove one entry; whether there was one. Reads no keychain item.
     pub fn delete(&self, name: &str) -> Result<bool, CliError> {
-        self.vault.delete(name)
+        self.vault.delete(&self.entry(name))
     }
 
-    /// Remove every entry and the vault's key; how many entries there were.
+    /// Remove every entry of this profile ([`ENTRIES`]); how many there
+    /// were. Reads no keychain item.
+    pub fn forget(&self) -> Result<usize, CliError> {
+        let mut n = 0;
+        for e in ENTRIES {
+            if self.delete(e)? {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Remove every entry of every profile and the vault's key; how many
+    /// entries there were.
     pub fn clear(&self) -> Result<usize, CliError> {
         self.vault.clear()
     }
@@ -198,8 +233,8 @@ impl Store {
     /// The R2 API token, `None` when there is none. One that does not read
     /// is an error naming the command that replaces it.
     pub fn r2(&self) -> Result<Option<R2Credentials>, CliError> {
-        let set_again = || format!("`{BIN} hosting set-r2 --access-key-id <ID> --stdin` stores it again");
-        let read = self.vault.get(R2).map_err(|e| match e.remedy() {
+        let set_again = || format!("`{CMD} hosting set-r2 --access-key-id <ID> --stdin` stores it again");
+        let read = self.vault.get(&self.entry(R2)).map_err(|e| match e.remedy() {
             Some(vault::REMEDY_DELETE_ENTRY) => e.with_remedy(set_again()).because(Reason::CredentialUnreadable),
             _ => remedied(e),
         });
@@ -221,31 +256,53 @@ impl Store {
     /// does not read is an error, never `None`: treating it as absent would
     /// read as an unexplained logout.
     fn session<T: DeserializeOwned>(&self, name: &str, what: &str) -> Result<Option<T>, CliError> {
-        let Some(text) = self.vault.get(name).map_err(remedied)? else {
+        let Some(text) = self.vault.get(&self.entry(name)).map_err(remedied)? else {
             return Ok(None);
         };
         serde_json::from_str(text.expose()).map(Some).map_err(|_| {
             CliError::Auth(format!("the stored {what} sign-in does not read"))
                 .because(Reason::CredentialUnreadable)
-                .with_remedy(format!("`{BIN} auth login`; the new sign-in replaces it"))
+                .with_remedy(format!("`{CMD} auth login`; the new sign-in replaces it"))
         })
     }
 
     fn put_session<T: Serialize>(&self, name: &str, value: &T) -> Result<(), CliError> {
         let text = serde_json::to_string(value).map_err(|_| CliError::Other("the sign-in did not serialize".into()))?;
-        self.vault.put(name, &Secret::new(text)).map_err(remedied)
+        self.vault.put(&self.entry(name), &Secret::new(text)).map_err(remedied)
     }
+}
+
+/// The vault: `piekstra.meta`'s, or with [`KEYCHAIN_SERVICE_ENV`] a
+/// test's. Opening it reads no keychain item.
+pub fn open_vault() -> Result<Vault, CliError> {
+    if hermetic() {
+        Ok(hermetic_vault(&test_vault_dir()?))
+    } else {
+        Vault::for_binary(BIN)
+    }
+}
+
+/// The vault a hermetic run keeps in `dir` (`$XDG_CONFIG_HOME/meta/vault`),
+/// its key a file beside it: for the tests, which also set up the state an
+/// older meta left.
+pub fn hermetic_vault(dir: &std::path::Path) -> Vault {
+    Vault::new(
+        TestFileKeys {
+            dir: dir.with_file_name("test-keys"),
+        },
+        dir,
+    )
 }
 
 /// The vault's errors with meta's own commands as their remedies.
 fn remedied(e: CliError) -> CliError {
     match e.remedy() {
         Some(vault::REMEDY_DELETE_ENTRY) => e
-            .with_remedy(format!("`{BIN} auth logout`, then sign in again"))
+            .with_remedy(format!("`{CMD} auth logout`, then sign in again"))
             .because(Reason::CredentialUnreadable),
         Some(vault::REMEDY_CLEAR) => e.with_remedy(format!(
-            "`{BIN} auth logout --forget` removes the sign-ins, the app secrets, the R2 token and the key; \
-             then set the app and sign in again"
+            "`{BIN} --profile <NAME> auth logout --forget` for each profile removes its sign-ins, app secrets \
+             and R2 token, and the vault's key with the last; then set the apps and sign in again"
         )),
         _ => e,
     }

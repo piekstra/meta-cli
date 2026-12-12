@@ -20,7 +20,7 @@ use crate::cli::{HostingCmd, HostingStatusArgs, SetR2Args};
 use crate::config::{self, R2Settings};
 use crate::r2::{self, Bucket};
 use crate::store::{self, R2Credentials};
-use crate::BIN;
+use crate::CMD;
 
 pub fn run(ctx: &Ctx, cmd: &HostingCmd) -> Result<(), CliError> {
     match cmd {
@@ -33,7 +33,7 @@ pub fn run(ctx: &Ctx, cmd: &HostingCmd) -> Result<(), CliError> {
 /// The command that stores the bucket, for remedies.
 pub fn set_r2_hint() -> String {
     format!(
-        "`{BIN} hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> \
+        "`{CMD} hosting set-r2 --account-id <ACCOUNT_ID> --bucket <BUCKET> --access-key-id <ACCESS_KEY_ID> \
          --stdin` with the secret access key on standard input (README: Video hosting for Threads)"
     )
 }
@@ -204,7 +204,7 @@ fn status(ctx: &Ctx, a: &HostingStatusArgs) -> Result<(), CliError> {
         println!("{}", place(v));
         println!("Cloudflare account: {}.", v["account_id"].as_str().unwrap_or("-"));
         if v["credentials_stored"] != true {
-            println!("Its API token is not stored: `{BIN} hosting set-r2 --access-key-id <ID> --stdin`.");
+            println!("Its API token is not stored: `{CMD} hosting set-r2 --access-key-id <ID> --stdin`.");
         }
         match v["valid"].as_bool() {
             Some(false) => println!("Check failed: {}", v["error"]["message"].as_str().unwrap_or("-")),
@@ -310,7 +310,7 @@ pub fn no_token() -> CliError {
     CliError::Auth("the R2 API token is not stored".into())
         .because(Reason::NoCredential)
         .with_remedy(format!(
-            "`{BIN} hosting set-r2 --access-key-id <ACCESS_KEY_ID> --stdin` with the secret access key on \
+            "`{CMD} hosting set-r2 --access-key-id <ACCESS_KEY_ID> --stdin` with the secret access key on \
              standard input"
         ))
 }

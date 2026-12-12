@@ -38,6 +38,12 @@ const COMMANDS: &[&[&str]] = &[
     &["hosting", "set-r2"],
     &["hosting", "status"],
     &["hosting", "unset"],
+    &["profiles"],
+    &["profiles", "list"],
+    &["profiles", "add"],
+    &["profiles", "rename"],
+    &["profiles", "remove"],
+    &["profiles", "adopt"],
     &["self-update"],
     &["completions"],
     &["info"],
@@ -84,7 +90,8 @@ fn info_declares_the_social_profile() {
     assert_eq!(code, 0);
     assert_eq!(v["schema"], "cli-info/v1");
     assert_eq!(v["profiles"], serde_json::json!(["social/v1"]));
-    assert_eq!(v["app_configured"], false);
+    // The apps are a profile's now: `info` names none.
+    assert!(v.get("app_configured").is_none());
     assert_eq!(v["platforms"], serde_json::json!(["instagram", "facebook", "threads"]));
 }
 
