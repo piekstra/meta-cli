@@ -54,6 +54,9 @@ fn a_scheduled_reel_moves_and_the_new_time_is_read_back() {
     let (code, v) = reschedule(&env, VIDEO, &at, &["--force"]);
     assert_eq!((code, &v["already"]), (0, &true.into()), "{v}");
     assert_eq!(writes(&env), 1);
+    let (code, v) = reschedule(&env, VIDEO, &at, &["--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(v["would"].as_str().unwrap().contains("send nothing"), "{v}");
 }
 
 #[test]
@@ -62,6 +65,7 @@ fn nothing_moves_without_a_yes() {
     let at = ahead(DAY);
     let (code, v) = reschedule(&env, VIDEO, &at, &[]);
     assert_eq!(code, 6, "{v}");
+    assert!(env.server.requests().is_empty(), "refused before anything is read");
     let (code, v) = reschedule(&env, VIDEO, &at, &["--dry-run"]);
     assert_eq!((code, &v["status"]), (0, &"dry_run".into()), "{v}");
     assert!(v["would"].as_str().unwrap().contains(&at), "{v}");
@@ -104,6 +108,21 @@ fn the_window_is_the_reel_s() {
 }
 
 #[test]
+fn a_page_post_moves_within_its_own_window() {
+    let env = scheduled(3600);
+    let id = format!("{PAGE}_200000000000002");
+    let (code, v) = reschedule(&env, &id, &ahead(31 * DAY), &["--force"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("30 days"), "{v}");
+    assert_eq!(writes(&env), 0);
+    let at = ahead(29 * DAY + 3600);
+    let (code, v) = reschedule(&env, &id, &at, &["--force"]);
+    assert_eq!((code, &v["verified"]), (0, &true.into()), "{v}");
+    assert_eq!(v["scheduled_at"], at.as_str(), "{v}");
+    assert_eq!(env.server.sent("POST", &id).len(), 1);
+}
+
+#[test]
 fn a_move_that_does_not_show_is_an_error_with_the_time_it_has() {
     for (how, why) in [
         (Moving::SaysNo, Some("refused")),
@@ -130,7 +149,10 @@ fn the_read_settles_a_late_or_lost_answer() {
     assert_eq!((code, &v["verified"]), (0, &true.into()), "{v}");
 
     let env = scheduled(3600);
-    env.server.set(|s| s.moving = Moving::LostAnswer);
+    env.server.set(|s| {
+        s.moving = Moving::LostAnswer;
+        s.move_lag = 2;
+    });
     let (code, v) = reschedule(&env, VIDEO, &ahead(DAY), &["--force"]);
     assert_eq!((code, &v["verified"]), (0, &true.into()), "{v}");
 }

@@ -207,8 +207,11 @@ otherwise; `--facebook-as` overrides.
   own reference documents no update. The posts guide documents the same
   request on a Page post, only for what its example changes (`message`), and
   only for a post the same app made.
-- So `posts reschedule` believes the read after it, not the answer: the new
-  time shows, or it is exit 5 with the time the post has.
+- So `posts reschedule` reads the post after it: the new time shows, or it
+  is exit 5 with the time the post has. If Facebook said it moved it and that
+  read fails, it is exit 0 with `verified: false` and a `warning`; if the
+  move failed and the read fails too, it is exit 5, not knowing whether the
+  post moved.
 - The window is the one for a new post (the documentation gives none for a
   change): from 10 minutes, to 29 days for a Reel, 30 days for a post and 6
   months for a Page video.
@@ -218,7 +221,8 @@ otherwise; `--facebook-as` overrides.
 - `DELETE /{id}` with the Page's token, for a video (a Reel included) or a
   Page post. The Page post reference documents it, answering
   `{"success": true}`; the Video reference and the Reels guide do not mention
-  deletion. **Unverified**: that it takes a scheduled Reel.
+  deletion, but Facebook does delete a scheduled Reel so, and a read right
+  after no longer finds it.
 - `posts delete` reads the object before and after. After, code 100 with
   subcode 33 means gone: the same token read it a moment before. A DELETE
   that failed is read too, since a try whose answer was lost may have

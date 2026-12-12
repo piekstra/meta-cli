@@ -560,32 +560,13 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
                 (200, fixture("graph/fb-video-ready.json"))
             }
         }
-        ("POST", "/300000000000002") => {
-            let at = req.form("scheduled_publish_time").and_then(|t| t.parse().ok());
-            let (moves, answer) = match st.moving {
-                Moving::Works => (true, (200, json!({"success": true}))),
-                Moving::SaysNo => (false, (200, json!({"success": false}))),
-                Moving::Unsupported => (false, not_found()),
-                Moving::Ignored => (false, (200, json!({"success": true}))),
-                Moving::ServerError => (false, (500, json!({}))),
-                Moving::LostAnswer => (true, (502, json!({}))),
-            };
-            if moves {
-                st.moved_to = at;
-            }
-            answer
-        }
+        ("POST", "/300000000000002") => move_post(req, st),
+        ("POST", r) if r == format!("{page}_200000000000002") => move_post(req, st),
         ("GET", "/300000000000002") => {
-            let lags = st.moved_to.is_some() && st.move_lag > 0;
-            st.move_lag -= usize::from(lags);
-            let moved = st.moved_to.filter(|_| !lags);
-            let mut v = match st.scheduled_in {
-                Some(secs) => {
+            let at = scheduled_at(st);
+            let mut v = match at {
+                Some(at) => {
                     let mut v = fixture("graph/fb-video-scheduled.json");
-                    let at = match moved {
-                        Some(t) => jiff::Timestamp::from_second(t).unwrap(),
-                        None => jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs),
-                    };
                     let at = at.strftime("%Y-%m-%dT%H:%M:%S+0000").to_string();
                     v["scheduled_publish_time"] = at.clone().into();
                     v["status"]["publishing_phase"]["publish_time"] = at.into();
@@ -612,7 +593,14 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
             let id = r.trim_start_matches('/');
             let posts = fixture("graph/fb-posts.json");
             match posts["data"].as_array().unwrap().iter().find(|p| p["id"] == id) {
-                Some(p) => (200, p.clone()),
+                Some(p) => {
+                    let mut p = p.clone();
+                    if let Some(at) = scheduled_at(st) {
+                        p["is_published"] = false.into();
+                        p["scheduled_publish_time"] = at.as_second().into();
+                    }
+                    (200, p)
+                }
                 None => not_found(),
             }
         }
@@ -625,6 +613,33 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
         }
         _ => not_found(),
     }
+}
+
+/// The scheduled post's time, a move included once it shows.
+fn scheduled_at(st: &mut State) -> Option<jiff::Timestamp> {
+    let lags = st.moved_to.is_some() && st.move_lag > 0;
+    st.move_lag -= usize::from(lags);
+    match st.moved_to.filter(|_| !lags) {
+        Some(t) => jiff::Timestamp::from_second(t).ok(),
+        None => st
+            .scheduled_in
+            .map(|secs| jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs)),
+    }
+}
+
+fn move_post(req: &Req, st: &mut State) -> (u16, Value) {
+    let (moves, answer) = match st.moving {
+        Moving::Works => (true, (200, json!({"success": true}))),
+        Moving::SaysNo => (false, (200, json!({"success": false}))),
+        Moving::Unsupported => (false, not_found()),
+        Moving::Ignored => (false, (200, json!({"success": true}))),
+        Moving::ServerError => (false, (500, json!({}))),
+        Moving::LostAnswer => (true, (502, json!({}))),
+    };
+    if moves {
+        st.moved_to = req.form("scheduled_publish_time").and_then(|t| t.parse().ok());
+    }
+    answer
 }
 
 /// A reply posted: remembered, so the next read of the thread shows it.

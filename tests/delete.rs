@@ -93,6 +93,7 @@ fn nothing_is_deleted_without_a_yes() {
     let env = scheduled(3600);
     let (code, v) = delete(&env, VIDEO, &[]);
     assert_eq!(code, 6, "{v}");
+    assert!(env.server.requests().is_empty(), "refused before anything is read");
     let (code, v) = delete(&env, VIDEO, &["--dry-run"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!((&v["status"], &v["dry_run"]), (&"dry_run".into(), &true.into()), "{v}");

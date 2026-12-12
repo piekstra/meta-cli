@@ -118,7 +118,7 @@ meta's own document, not one of the profile's. Facebook only.
 
 | Field | |
 |---|---|
-| `status` | `scheduled`, or `dry_run`: the post was read and not changed, and `would` says what would be |
+| `status` | `scheduled`, or `dry_run`: the post was read and not changed, and `would` says what would be, or that nothing would be sent |
 | `was_scheduled_at`, `scheduled_at` | its time when it was read, and the new one |
 | `already` | `true`: it had that time, and nothing was sent |
 | `verified` | `true`: Facebook shows the new time. `false`: Facebook said it moved it and the read after that failed, as `warning` and `warning_reason` say |

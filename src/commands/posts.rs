@@ -587,20 +587,12 @@ fn plan(ctx: &Ctx, a: &CreateArgs) -> Result<Plan, CliError> {
     let publish_at = match &a.publish_at {
         Some(s) => {
             let at = time::parse_publish_at("publish-at", s)?;
-            let now = crate::now();
-            let reel = facebook_as == Some(FacebookKind::Reel);
-            let (most, said) = if reel {
-                (29 * 86400, "29 days")
+            let window = if facebook_as == Some(FacebookKind::Reel) {
+                REEL_WINDOW
             } else {
-                (180 * 86400, "6 months")
+                VIDEO_WINDOW
             };
-            if at <= now + 600 || at >= now + most {
-                return Err(CliError::Usage(format!(
-                    "--publish-at is {}; Facebook schedules a {} from 10 minutes to {said} ahead",
-                    time::from_unix(at),
-                    if reel { "Reel" } else { "Page video" }
-                )));
-            }
+            in_window("publish-at", at, &window)?;
             Some(at)
         }
         None => None,
@@ -1333,6 +1325,55 @@ fn publish(ctx: &Ctx, a: &PublishArgs) -> Result<(), CliError> {
 
 const DAY: u64 = 86_400;
 
+/// How far ahead Facebook schedules a kind of post, from 10 minutes on.
+struct Window {
+    what: &'static str,
+    most: u64,
+    said: &'static str,
+}
+
+const REEL_WINDOW: Window = Window {
+    what: "Reel",
+    most: 29 * DAY,
+    said: "29 days",
+};
+const VIDEO_WINDOW: Window = Window {
+    what: "Page video",
+    most: 180 * DAY,
+    said: "6 months",
+};
+const POST_WINDOW: Window = Window {
+    what: "post",
+    most: 30 * DAY,
+    said: "30 days",
+};
+
+fn in_window(flag: &str, at: u64, w: &Window) -> Result<(), CliError> {
+    let now = now();
+    if at <= now + 600 || at >= now + w.most {
+        return Err(CliError::Usage(format!(
+            "--{flag} is {}; Facebook schedules a {} from 10 minutes to {} ahead",
+            time::from_unix(at),
+            w.what,
+            w.said
+        )));
+    }
+    Ok(())
+}
+
+/// Exit 6 before the Keychain or Meta is read, when nobody can be asked.
+fn confirmable(ctx: &Ctx, sure: bool, what: &str) -> Result<(), CliError> {
+    confirm::require_confirmable(sure, ctx.common.interactive(), what)
+}
+
+/// Whether a write failed by Meta's refusal, so that nothing is on its way.
+/// After any other failure the change may have been made and not show yet.
+fn said_no(failed: &Option<CliError>) -> bool {
+    failed
+        .as_ref()
+        .is_some_and(|e| e.exit_code() == 4 || e.reason() == Some(REFUSED))
+}
+
 fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
     let platform = ctx.need_platform("posts reschedule")?;
     if platform != Platform::Facebook {
@@ -1344,14 +1385,26 @@ fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
     check_id(&a.id, "post")?;
     let at = time::parse_publish_at("at", &a.at)?;
     // The widest window, before anything is read; the post's own after.
-    in_window(at, "video")?;
+    in_window(
+        "at",
+        at,
+        &Window {
+            what: "post",
+            ..VIDEO_WINDOW
+        },
+    )?;
+    confirmable(ctx, a.force || a.dry_run, &format!("move Facebook post {}", a.id))?;
     let signed = Signed::open(ctx)?;
     let (api, s) = signed.graph_page_api()?;
     let m = ours(&api, &s.page_id, &a.id)?;
     let post = as_post(&m, &a.id)?;
     still_scheduled(&m, &a.id)?;
-    let kind = post.kind.as_deref().unwrap_or("post");
-    in_window(at, kind)?;
+    let window = match post.kind.as_deref() {
+        Some("reel") => REEL_WINDOW,
+        Some("video") => VIDEO_WINDOW,
+        _ => POST_WINDOW,
+    };
+    in_window("at", at, &window)?;
 
     let new = time::from_unix(at);
     let old = post.scheduled_at.clone().unwrap_or_default();
@@ -1375,7 +1428,12 @@ fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
     let already = scheduled_for(&m) == Some(at);
     v.insert("already".into(), already.into());
     if a.dry_run {
-        v.insert("would".into(), prompt.into());
+        let would = if already {
+            format!("send nothing: {} is already scheduled for {new}", a.id)
+        } else {
+            prompt
+        };
+        v.insert("would".into(), would.into());
         return emit_moved(ctx, Value::Object(v));
     }
     if already {
@@ -1386,7 +1444,7 @@ fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
     // The question may have waited long for its answer.
     if !a.force {
         still_scheduled(&ours(&api, &s.page_id, &a.id)?, &a.id)?;
-        in_window(at, kind)?;
+        in_window("at", at, &window)?;
     }
 
     let form = [("scheduled_publish_time", at.to_string())];
@@ -1398,7 +1456,7 @@ fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
         Err(e) if e.is_auth() => return Err(e),
         Err(e) => Some(e),
     };
-    match (moved(&api, &s.page_id, &a.id, at, refused.is_none()), refused) {
+    match (moved(&api, &s.page_id, &a.id, at, !said_no(&refused)), refused) {
         (Ok(None), _) => {
             v.insert("verified".into(), true.into());
         }
@@ -1414,7 +1472,12 @@ fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
                 None => None,
             };
             let fix = e.as_ref().and_then(CliError::remedy).map_or_else(
-                || "move it in Meta Business Suite, or delete it with `posts delete`".to_string(),
+                || {
+                    format!(
+                        "`{BIN} posts get {} --platform facebook` shows how it stands; move it in Meta Business Suite",
+                        a.id
+                    )
+                },
                 str::to_string,
             );
             return Err(because(CliError::Upstream(what), why).with_remedy(fix));
@@ -1436,23 +1499,6 @@ fn reschedule(ctx: &Ctx, a: &RescheduleArgs) -> Result<(), CliError> {
         }
     }
     emit_moved(ctx, Value::Object(v))
-}
-
-/// Facebook's scheduling window for this kind of post.
-fn in_window(at: u64, kind: &str) -> Result<(), CliError> {
-    let (most, said, what) = match kind {
-        "reel" => (29 * DAY, "29 days", "Reel"),
-        "video" => (182 * DAY, "6 months", "Page video"),
-        _ => (30 * DAY, "30 days", "post"),
-    };
-    let now = now();
-    if at <= now + 600 || at >= now + most {
-        return Err(CliError::Usage(format!(
-            "--at is {}; Facebook schedules a {what} from 10 minutes to {said} ahead",
-            time::from_unix(at)
-        )));
-    }
-    Ok(())
 }
 
 fn scheduled_for(m: &Value) -> Option<u64> {
@@ -1524,6 +1570,7 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         )));
     }
     check_id(&a.id, "post")?;
+    confirmable(ctx, a.force || a.dry_run, &format!("delete Facebook post {}", a.id))?;
     let signed = Signed::open(ctx)?;
     let (api, s) = signed.graph_page_api()?;
     let path = format!("/{}", a.id);
@@ -1576,7 +1623,7 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         Err(e) if e.is_auth() => return Err(e),
         Err(e) => Some(e),
     };
-    match (gone(&api, &path, refused.is_none()), refused) {
+    match (gone(&api, &path, !said_no(&refused)), refused) {
         (Ok(true), _) => {
             v.insert("verified".into(), true.into());
         }
