@@ -119,13 +119,9 @@ fn an_unknown_or_malformed_profile_is_exit_2_and_none_configured_names_add() {
     let out = env.bare_cmd().args(["posts", "list", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(
-        v["error"]["remedy"]
-            .as_str()
-            .unwrap()
-            .contains("meta profiles add <NAME>"),
-        "{v}"
-    );
+    let remedy = v["error"]["remedy"].as_str().unwrap();
+    assert!(remedy.contains("meta profiles add <NAME>"), "{v}");
+    assert!(remedy.contains("meta profiles adopt <NAME>"), "{v}");
 }
 
 #[test]
