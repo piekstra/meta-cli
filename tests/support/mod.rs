@@ -196,6 +196,8 @@ pub enum Deletion {
     Refused,
     /// The error Meta also gives for an object it does not have.
     Unsupported,
+    /// A 500 with no error of Meta's, and the object stays.
+    ServerError,
     /// Deleted, and the first answer is a 502.
     LostAnswer,
 }
@@ -458,6 +460,7 @@ fn graph(req: &Req, st: &mut State, rest: &str) -> (u16, Value) {
                 json!({"error": {"message": "This video cannot be deleted", "type": "OAuthException", "code": 100}}),
             ),
             Deletion::Unsupported => not_found(),
+            Deletion::ServerError => (500, json!({})),
             Deletion::LostAnswer => {
                 st.deleted.push(id);
                 (502, json!({}))

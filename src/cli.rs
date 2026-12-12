@@ -174,9 +174,9 @@ pub enum PostsCmd {
     /// Threads) (post-create/v1). Asks first unless --force.
     Publish(PublishArgs),
     /// Delete a Facebook post of ours, a scheduled one before it goes out
-    /// (post-delete/v1). Reads it first, refuses one already published
-    /// without --published, and reads it again to see it gone. Asks first
-    /// unless --force.
+    /// (post-delete/v1). Reads it first, refuses one already published, or due
+    /// within two minutes, without --published, and reads it again to see it
+    /// gone. Asks first unless --force.
     #[command(visible_alias = "cancel")]
     Delete(DeleteArgs),
 }

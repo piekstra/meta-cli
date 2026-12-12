@@ -1405,19 +1405,19 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         // Never the refusal's own exit code: Meta refuses a deletion it does
         // not support as it does one of an object it does not have.
         (Ok(false), Some(e)) => {
-            let why = e.reason().filter(|_| e.exit_code() == 5).unwrap_or(REFUSED);
-            return Err(
-                CliError::Upstream(format!("{} is still on Facebook, not deleted: {}", a.id, e.message())).because(why),
-            );
+            let what = format!("{} is still on Facebook, not deleted: {}", a.id, e.message());
+            let why = if e.exit_code() == 4 { Some(REFUSED) } else { e.reason() };
+            return Err(because(CliError::Upstream(what), why));
         }
         (Err(read), Some(e)) => {
-            return Err(CliError::Upstream(format!(
+            let what = format!(
                 "{} may or may not be deleted: {}; and reading it back failed: {}",
                 a.id,
                 e.message(),
                 read.message()
-            ))
-            .with_remedy(still_there(&a.id)))
+            );
+            let why = read.reason().or_else(|| e.reason());
+            return Err(because(CliError::Upstream(what), why).with_remedy(still_there(&a.id)));
         }
         (Ok(false), None) => {
             return Err(
@@ -1431,6 +1431,14 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<(), CliError> {
         }
     }
     emit_deleted(ctx, Value::Object(v))
+}
+
+/// The error with a reason, when there is one.
+fn because(e: CliError, why: Option<Reason>) -> CliError {
+    match why {
+        Some(r) => e.because(r),
+        None => e,
+    }
 }
 
 fn still_there(id: &str) -> String {
@@ -1457,18 +1465,18 @@ fn ours(api: &Api<'_, BlockingTransport>, page: &str, id: &str) -> Result<Value,
     Ok(m)
 }
 
-/// The post's stage now, refused when it is published and --published was
-/// not given.
+/// The post's stage now, refused when it is published, or about to be, and
+/// --published was not given.
 fn allowed(m: &Value, a: &DeleteArgs) -> Result<facebook::Stage, CliError> {
-    let stage = facebook::stage(m, (now() + DUE) as i64);
-    if stage == facebook::Stage::Published && !a.published {
+    let soon = facebook::stage(m, (now() + DUE) as i64);
+    if soon == facebook::Stage::Published && !a.published {
         return Err(
             CliError::Usage(format!("{} is already published, or goes out within two minutes", a.id))
                 .because(PUBLISHED)
                 .with_remedy("add --published to delete a published post with its views, likes and comments"),
         );
     }
-    Ok(stage)
+    Ok(facebook::stage(m, now() as i64))
 }
 
 /// Whether Facebook no longer has the object. `wait` reads it again for one

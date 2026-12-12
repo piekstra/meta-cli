@@ -119,7 +119,7 @@ document, not one of the profile's. Facebook only.
 | Field | |
 |---|---|
 | `status` | `deleted`, or `dry_run`: the post was read and not deleted, and `would` says what would be |
-| `was` | `scheduled`, `draft` or `published` when it was read |
+| `was` | `scheduled`, `draft` or `published` when it was read; `published` also when its time had come, or Facebook did not say |
 | `verified` | `true`: Facebook no longer has the post. `false`: Facebook said it deleted it and the read after that failed, as `warning` and `warning_reason` say |
 
 A published post without `--published` is exit 2, reason

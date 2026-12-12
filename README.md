@@ -202,8 +202,8 @@ Instagram and Threads time, and hands Facebook its time with `--publish-at`
 
 `meta posts delete <ID> -p facebook` (alias `cancel`) takes back a scheduled
 Facebook post, by the id `posts create` printed. It reads the post first,
-refuses one that is already published unless `--published` is given, asks
-unless `--force`, and reads the post again to confirm it is gone. `--dry-run`
+refuses one that is already published, or due within two minutes, unless
+`--published` is given, asks unless `--force`, and reads the post again to confirm it is gone. `--dry-run`
 only reads. Instagram and Threads posts are deleted in their apps.
 
 A caption with a referral or affiliate link (`?ref=`, `?tag=`, `aff…`) must

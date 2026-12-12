@@ -65,12 +65,12 @@ fn a_scheduled_video_reads_as_scheduled() {
 #[test]
 fn a_published_post_needs_its_own_flag() {
     let page_post = format!("{PAGE}_200000000000001");
-    for (env, id) in [
-        (Env::signed_in(), VIDEO),
-        (Env::signed_in(), page_post.as_str()),
+    for (env, id, was) in [
+        (Env::signed_in(), VIDEO, "published"),
+        (Env::signed_in(), page_post.as_str(), "published"),
         // Its time has come, whatever `published` still says, or is close.
-        (scheduled(-1), VIDEO),
-        (scheduled(60), VIDEO),
+        (scheduled(-1), VIDEO, "published"),
+        (scheduled(60), VIDEO, "scheduled"),
     ] {
         for flags in [&["--force"][..], &["--dry-run"]] {
             let (code, v) = delete(&env, id, flags);
@@ -83,7 +83,7 @@ fn a_published_post_needs_its_own_flag() {
         assert_eq!(deletes(&env), 0);
         let (code, v) = delete(&env, id, &["--published", "--force"]);
         assert_eq!(code, 0, "{v}");
-        assert_eq!((&v["was"], &v["verified"]), (&"published".into(), &true.into()), "{v}");
+        assert_eq!((&v["was"], &v["verified"]), (&was.into(), &true.into()), "{v}");
         assert_eq!(deletes(&env), 1);
     }
 }
@@ -132,6 +132,19 @@ fn a_refused_deletion_is_an_error() {
 }
 
 #[test]
+fn a_server_error_is_not_called_a_refusal() {
+    let env = scheduled(3600);
+    env.server.set(|s| s.delete = Deletion::ServerError);
+    let (code, v) = delete(&env, VIDEO, &["--force"]);
+    assert_eq!(code, 5, "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("still on Facebook"),
+        "{v}"
+    );
+    assert!(v["error"].get("reason").is_none(), "{v}");
+}
+
+#[test]
 fn a_deletion_nothing_confirms_is_not_called_either_way() {
     for how in [Deletion::Unsupported, Deletion::LostAnswer] {
         let env = scheduled(3600);
@@ -145,6 +158,7 @@ fn a_deletion_nothing_confirms_is_not_called_either_way() {
             v["error"]["message"].as_str().unwrap().contains("may or may not"),
             "{v}"
         );
+        assert_eq!(v["error"]["reason"], "credential_refused", "{v}");
         assert!(v["error"]["remedy"].as_str().unwrap().contains("posts get"), "{v}");
     }
 }
